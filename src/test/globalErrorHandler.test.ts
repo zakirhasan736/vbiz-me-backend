@@ -4,8 +4,10 @@ import { test } from 'node:test'
 import globalErrorHandler from '../middlewares/globalErrorHandler'
 
 function runHandler(error: unknown) {
-  let status = 0
-  let body: Record<string, unknown> | null = null
+  const captured: { status: number; body: Record<string, unknown> | null } = {
+    status: 0,
+    body: null,
+  }
   const req = {
     method: 'GET',
     originalUrl: '/api/v1/example',
@@ -15,11 +17,11 @@ function runHandler(error: unknown) {
   } as unknown as Request
   const res = {
     status(code: number) {
-      status = code
+      captured.status = code
       return this
     },
     json(payload: Record<string, unknown>) {
-      body = payload
+      captured.body = payload
       return this
     },
     getHeader() {
@@ -29,7 +31,7 @@ function runHandler(error: unknown) {
   const next = (() => undefined) as NextFunction
 
   globalErrorHandler(error as Error, req, res, next)
-  return { status, body }
+  return captured
 }
 
 test('http-errors Bad Request stays 400 instead of becoming a Sentry 500', () => {
