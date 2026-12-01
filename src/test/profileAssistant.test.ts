@@ -11,6 +11,7 @@ import {
   publicLiveTokenShape,
 } from '../services/assistantPolicy'
 import { needsServerOcr, ocrWithFallback } from '../services/documentOcr.service'
+import { DEFAULT_GEMINI_LIVE_MODEL, resolveGeminiLiveModel } from '../services/geminiLiveModel'
 
 test('assistant enabled parsing supports legacy checkbox values', () => {
   for (const value of [true, 1, '1', 'TRUE', 'yes', 'on', 'enabled']) {
@@ -96,13 +97,22 @@ test('OCR uses primary model then Terra fallback', async () => {
 test('Gemini public response includes only short-lived token metadata', () => {
   const response = publicLiveTokenShape({
     token: { name: 'ephemeral-token' },
-    model: 'gemini-3.1-flash-live-preview',
+    model: 'gemini-3.8-live',
     expiresAt: '2026-08-18T18:30:00.000Z',
     newSessionExpiresAt: '2026-08-18T18:01:00.000Z',
   })
   assert.equal(response.token, 'ephemeral-token')
   assert.equal('apiKey' in response, false)
   assert.equal('GEMINI_API_KEY' in response, false)
+})
+
+test('a retired Gemini Live model in the env falls back to the current model', () => {
+  assert.equal(resolveGeminiLiveModel('gemini-3.1-flash-live-preview'), DEFAULT_GEMINI_LIVE_MODEL)
+  assert.equal(resolveGeminiLiveModel(''), DEFAULT_GEMINI_LIVE_MODEL)
+  assert.equal(resolveGeminiLiveModel(undefined), DEFAULT_GEMINI_LIVE_MODEL)
+  assert.equal(DEFAULT_GEMINI_LIVE_MODEL, 'gemini-3.8-live')
+  // A newer model chosen in the env is respected.
+  assert.equal(resolveGeminiLiveModel('gemini-3.8-live-extended-thinking'), 'gemini-3.8-live-extended-thinking')
 })
 
 test('landing live-token route is registered without exposing GEMINI_API_KEY', async () => {
