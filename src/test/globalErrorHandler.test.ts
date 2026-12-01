@@ -1,6 +1,6 @@
+import type { NextFunction, Request, Response } from 'express'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { NextFunction, Request, Response } from 'express'
 import globalErrorHandler from '../middlewares/globalErrorHandler'
 
 function runHandler(error: unknown) {
