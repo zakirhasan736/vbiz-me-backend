@@ -1,71 +1,67 @@
 # Push Notifications Setup — vBiz Me
 **Date:** 2026-12-02  
-**Status:** Code is complete. This document is the only remaining operational checklist.
+**Status:** Code is complete. This is the operational checklist.
 
-## What already works in code
-- Full Web Push (VAPID + ECDH/AES-GCM encryption).
-- Public card subscribe / preferences / unsubscribe / rotate endpoints.
-- Service worker handles `push`, lock-screen high-urgency, and self-healing on endpoint change.
-- Owner and follower audiences with per-type preferences.
-- Triggers already fire `pushService.notifyProfileUpdate(...)` (and related methods) when contact info, photos, videos, events, announcements, theme, etc. change.
-- Dead subscriptions are cleaned up automatically (`VapidPkHashMismatch`, 410, etc.).
+## Sample VAPID keys (EXAMPLE ONLY — generate your own for production)
 
-## What you must do (one-time)
+```env
+# EXAMPLE ONLY — do not use in production
+VAPID_PUBLIC_KEY=BJwA3OvLgJCTN47N1W1G19v1IUvZnIcxwdGo3KMSM8mo1KfgJQEtUS131-rFhqo2bofC6i8lSGJZduvuKTuY05w
+VAPID_PRIVATE_KEY=KiKm9POuH0ZSI5LqJtjsDpwtE94e_iB9vEMCoIFUO6g
+VAPID_SUBJECT=mailto:support@vbiz.me
+```
 
-### 1. Generate VAPID keys (once, keep forever)
+**Generate your own real keys:**
 ```bash
 npx web-push generate-vapid-keys
 ```
-You will get a **Public Key** and a **Private Key**.
+or
+```bash
+node -e "const c=require('crypto');const e=c.createECDH('prime256v1');e.generateKeys();console.log('PUBLIC:',e.getPublicKey('base64url'));console.log('PRIVATE:',e.getPrivateKey('base64url'));"
+```
 
-**Never commit the private key.** Treat it like a database password.
+## What you must do (one-time)
 
-### 2. Backend environment (`vbiz-me-backend/.env` or secrets manager)
+### 1. Backend environment (`vbiz-me-backend/.env`)
 ```env
-VAPID_PUBLIC_KEY=BEl6...paste-public-key-here...
-VAPID_PRIVATE_KEY=UUxI...paste-private-key-here...
+VAPID_PUBLIC_KEY=YOUR_PUBLIC_KEY_HERE
+VAPID_PRIVATE_KEY=YOUR_PRIVATE_KEY_HERE
 VAPID_SUBJECT=mailto:admin@vbizme.com
 ```
-Restart the API after changing these.
+Restart the API after saving.
 
-### 3. Frontend environment (`vbiz-me-administration/.env` or `.env.local`)
+### 2. Frontend environment (`vbiz-me-administration/.env.local`)
 ```env
-NEXT_PUBLIC_VAPID_PUBLIC_KEY=BEl6...exact-same-public-key-as-backend...
+NEXT_PUBLIC_VAPID_PUBLIC_KEY=YOUR_PUBLIC_KEY_HERE
 ```
-The public key **must be identical**. Restart the Next.js app.
+Must be the **exact same** public key. Restart Next.js.
 
-The frontend prefers the live endpoint `GET /api/v1/public/push/vapid-public-key` and falls back to this env var.
-
-### 4. Verify keys are live
+### 3. Verify
 ```bash
 curl -s https://YOUR-API/api/v1/public/push/vapid-public-key
 ```
-Expected: `{ "success": true, "data": { "publicKey": "BEl6..." } }`
+Should return the public key.
 
-### 5. User subscription (required for delivery)
+### 4. User must subscribe
 - Open a public vCard.
-- Allow notifications when the prompt appears (or use the follow / notification modal).
-- On iOS the user must add the PWA to the home screen before push works reliably.
-- Saving a contact to the phone does **not** automatically subscribe them.
+- Allow notifications (or use the follow modal).
+- On iOS: Add to Home Screen first.
+- Saving the contact does **not** auto-subscribe.
 
-### 6. What triggers a notification
-When the card owner updates contact info, adds a photo/video, posts an event flyer, changes theme, etc., the existing code already calls the push service for active followers (respecting their preference toggles). High urgency is set so locked/idle devices can show it on the lock screen (OS permitting).
+### 5. Test
+1. Subscribe from a real device.
+2. Update the card (photo, contact, event, etc.).
+3. Notification should appear (lock screen if OS allows).
 
-## Security rules
-- Private VAPID key stays only on the backend.
-- Do not rotate keys after users have subscribed (causes `VapidPkHashMismatch` until they re-subscribe). The code handles rotation, but delivery gaps until re-subscribe.
-- Store production keys in a secrets manager, not plain text in shared places.
-
-## Quick test
-1. Subscribe on a public card from a real device (Chrome/Edge desktop or Android, or iOS PWA on home screen).
-2. From the back office or API, update something on that card (contact, photo, event).
-3. The subscribed device should receive the notification (lock screen if the OS allows).
+## Security
+- Private key never leaves the backend.
+- Do not rotate keys after users subscribe (causes delivery gaps until re-subscribe).
+- Store production keys in a secrets manager.
 
 ## Troubleshooting
-- 503 “missing VAPID keys” → backend env not loaded / not restarted.
-- Subscribe fails → public key missing or mismatched; check live endpoint.
-- Apple silent failures → key mismatch after rotation; force re-subscribe.
-- No notification after update → user never subscribed, preferences off, or endpoint deactivated.
+- 503 missing VAPID → env not loaded / not restarted.
+- Subscribe fails → public key mismatch.
+- No notification → user never subscribed or preferences off.
 
 ---
-**Code is ready.** Complete the env steps above and push notifications will work end-to-end, including lock-screen delivery where the OS permits.
+**Code is ready.** Set the keys, restart, and have users subscribe. Push notifications (including lock-screen) will work.
