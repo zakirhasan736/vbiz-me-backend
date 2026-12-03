@@ -1,6 +1,6 @@
 # Push Notifications Setup — vBiz Me
 
-**Date:** 2026-12-02  
+**Date:** 2026-12-04  
 **Status:** Code is complete. This is the operational checklist.
 
 ## Sample VAPID keys (EXAMPLE ONLY — generate your own for production)
@@ -56,7 +56,7 @@ Should return the public key.
 
 - Open a public vCard.
 - Allow notifications (or use the follow modal).
-- On iOS: Add to Home Screen first.
+- On iOS: Add to Home Screen first (see detailed steps below).
 - Saving the contact does **not** auto-subscribe.
 
 ### 5. Test
@@ -64,6 +64,28 @@ Should return the public key.
 1. Subscribe from a real device.
 2. Update the card (photo, contact, event, etc.).
 3. Notification should appear (lock screen if OS allows).
+
+## iOS: Add to Home Screen (required for push)
+
+On iPhone and iPad, Safari (and Chrome) only allow Web Push after the site is installed as a Home Screen web app. Without this step, the subscribe button will fail or show guidance to add to Home Screen.
+
+### Steps for the user
+
+1. Open the public vCard in **Safari** (recommended). Chrome on iOS also works but Safari is more reliable.
+2. Tap the **Share** button (square with arrow pointing up) at the bottom of the screen.
+3. Scroll down and tap **Add to Home Screen**.
+4. Optionally edit the name, then tap **Add**.
+5. The vCard icon now appears on the Home Screen.
+6. **Open the card from that Home Screen icon** (not from the browser tab).
+7. Tap the follow / enable notifications button and choose **Allow** when the system prompt appears.
+8. Notifications will now arrive for that device (including lock screen when the OS allows).
+
+### Important iOS notes
+
+- The site must be served over HTTPS.
+- The user must open the installed Home Screen version before granting permission.
+- If they previously denied permission, they must go to **Settings → Notifications → [App Name]** and enable it, or remove the Home Screen icon and re-add it.
+- iOS does not support notification actions (buttons) as reliably as Android/desktop; the body tap still opens the card.
 
 ## Security
 
@@ -76,7 +98,8 @@ Should return the public key.
 - 503 missing VAPID → env not loaded / not restarted.
 - Subscribe fails → public key mismatch.
 - No notification → user never subscribed or preferences off.
+- iOS subscribe fails or shows Home Screen message → user did not add to Home Screen and open from the icon first.
 
 ---
 
-**Code is ready.** Set the keys, restart, and have users subscribe. Push notifications (including lock-screen) will work.
+**Code is ready.** Set the keys, restart, and have users subscribe (with the iOS Home Screen step on Apple devices). Push notifications (including lock-screen) will work without a native app.
