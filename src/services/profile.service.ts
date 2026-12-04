@@ -4703,6 +4703,8 @@ export type TeamNoticeRow = {
   recipientCount?: number
   createdAt: string
   status: string
+  mediaUrl?: string
+  mediaKind?: 'audio' | 'video' | 'gif'
   /** admin = staff Notice / banner; owner = card or corporate owner popup. */
   source?: 'admin' | 'owner'
 }
@@ -4715,6 +4717,8 @@ function serializeTeamNotice(
     audience: string
     targetProfileId: string | null
     recipientCount: number | null
+    mediaUrl?: string | null
+    mediaKind?: string | null
     createdAt: Date
     status: string
   },
@@ -4722,6 +4726,9 @@ function serializeTeamNotice(
 ): TeamNoticeRow {
   const allowed = new Set(['broadcast', 'system', 'info', 'warning', 'success'])
   const type = allowed.has(row.type) ? (row.type as TeamNoticeRow['type']) : 'broadcast'
+  const mediaKind =
+    row.mediaKind === 'audio' || row.mediaKind === 'video' || row.mediaKind === 'gif' ? row.mediaKind : undefined
+  const mediaUrl = row.mediaUrl?.trim() || undefined
   return {
     id: row.id,
     text: row.text,
@@ -4731,6 +4738,7 @@ function serializeTeamNotice(
     recipientCount: row.recipientCount ?? undefined,
     createdAt: row.createdAt.toISOString(),
     status: row.status,
+    ...(mediaUrl && mediaKind ? { mediaUrl, mediaKind } : {}),
     ...(source ? { source } : {}),
   }
 }
@@ -4828,6 +4836,8 @@ const createTeamNotice = async (
     targetProfileId?: string
     deliver?: boolean
     onlyBackoffice?: boolean
+    mediaUrl?: string
+    mediaKind?: 'audio' | 'video' | 'gif'
   }
 ): Promise<TeamNoticeRow> => {
   const staff = isAdminRole(role)
@@ -4836,6 +4846,12 @@ const createTeamNotice = async (
   }
 
   const text = input.text.trim()
+  const mediaUrl = input.mediaUrl?.trim() || ''
+  const mediaKind =
+    mediaUrl && (input.mediaKind === 'audio' || input.mediaKind === 'video' || input.mediaKind === 'gif')
+      ? input.mediaKind
+      : undefined
+  const mediaFields = mediaUrl && mediaKind ? { mediaUrl, mediaKind } : {}
   if (!text) throw new AppError(400, 'Announcement text is required')
 
   let recipientCount: number | undefined
@@ -4921,6 +4937,7 @@ const createTeamNotice = async (
             sendPush: '0',
             channel: 'inbox',
             topic: 'card',
+            ...mediaFields,
           },
         })
         .catch((error) => logger.error('Card owner backoffice notice failed', { targetProfileId, error }))
@@ -4934,6 +4951,7 @@ const createTeamNotice = async (
         audience: 'savers',
         targetProfileId,
         recipientCount: recipientCount ?? 0,
+        ...mediaFields,
         status: 'active',
       },
     })
@@ -5034,6 +5052,7 @@ const createTeamNotice = async (
                 channel: 'inbox',
                 showPublic: '1',
                 sendPush: '0',
+                ...mediaFields,
               },
             })
             .catch((error) => logger.error('Card owner backoffice notice failed', { targetProfileId, error }))
@@ -5064,6 +5083,7 @@ const createTeamNotice = async (
       audience: input.audience,
       targetProfileId: targetProfileId || null,
       recipientCount: recipientCount ?? null,
+      ...mediaFields,
       status: 'active',
     },
   })
