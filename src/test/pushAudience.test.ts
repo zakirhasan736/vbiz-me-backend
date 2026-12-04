@@ -7,6 +7,7 @@ import {
   exactOwnerPushProfileIds,
   excludedCorporateOwnerId,
   isOperationalPushType,
+  matchesDirectOwnerAnnouncement,
   mergeAnnouncementPushProfiles,
   ownerDeviceCardWhere,
   resolveStoredAudience,
@@ -88,6 +89,15 @@ describe('push audience', () => {
     assert.deepEqual(subscriberKindsForDelivery('owners'), ['owner'])
     assert.deepEqual(subscriberKindsForDelivery('followers'), ['follower'])
     assert.equal(subscriberKindsForDelivery('all'), null)
+  })
+
+  it('gives a specific card announcement only to that card’s direct owner', () => {
+    assert.equal(matchesDirectOwnerAnnouncement({ profileId: 'julie-card', directProfileIds: ['julie-card'] }), true)
+    assert.equal(
+      matchesDirectOwnerAnnouncement({ profileId: 'julie-card', directProfileIds: ['corp-hq', 'other-card'] }),
+      false
+    )
+    assert.equal(matchesDirectOwnerAnnouncement({ profileId: '', directProfileIds: ['julie-card'] }), false)
   })
 
   it('matches inbox notices by userId / owned profile, not shared corporate email', () => {

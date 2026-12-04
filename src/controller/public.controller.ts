@@ -55,8 +55,15 @@ const getSettings = catchAsyncError(async (req, res) => {
 
 const getProfileAnnouncement = catchAsyncError(async (req, res) => {
   const viewer = getPublicViewerIdentity(req, req.query.visitorId)
-  const data = await announcementService.getActiveForPublicCard(param(req.params.id), viewer)
-  sendPublicResponse(res, { success: true, data })
+  const { global: globalBanner, specific } = await announcementService.getActiveForPublicCard(
+    param(req.params.id),
+    viewer
+  )
+  sendPublicResponse(res, {
+    success: true,
+    data: globalBanner,
+    specific,
+  })
 })
 
 const dismissProfileAnnouncement = catchAsyncError(async (req, res) => {

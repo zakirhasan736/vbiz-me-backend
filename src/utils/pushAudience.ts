@@ -178,6 +178,17 @@ export function exactOwnerPushProfileIds(input: {
  * - Corporate owner: ownedProfileIds includes own cards + linked member cards (companyUserId)
  * - Shared corporate email alone is never enough when meta tags a different user/card
  */
+/**
+ * Admin "specific card owner" announcements belong to the card's direct owner only.
+ * A corporate parent does not receive a member card's announcement just because the
+ * card is linked under the company.
+ */
+export function matchesDirectOwnerAnnouncement(input: { profileId?: string | null; directProfileIds: string[] }) {
+  const profileId = input.profileId?.trim() || ''
+  if (!profileId) return false
+  return input.directProfileIds.includes(profileId)
+}
+
 export function userMatchesSpecificAnnouncement(input: {
   userId: string
   userEmail: string
