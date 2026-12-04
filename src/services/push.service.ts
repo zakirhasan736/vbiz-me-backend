@@ -392,6 +392,40 @@ const subscribe = async (input: {
   }
 }
 
+const PUBLIC_CARD_PREF_FIELDS = [
+  'serviceUpdates',
+  'portfolioUpdates',
+  'contactUpdates',
+  'offers',
+  'businessHours',
+  'news',
+  'eventUpdates',
+  'announcementUpdates',
+  'themeUpdates',
+] as const
+
+const publicCardUpdatesOff = {
+  serviceUpdates: false,
+  portfolioUpdates: false,
+  contactUpdates: false,
+  offers: false,
+  businessHours: false,
+  news: false,
+  eventUpdates: false,
+  announcementUpdates: false,
+  themeUpdates: false,
+}
+
+/** Public follow is on when this device still wants card updates. Owner operational alerts are separate. */
+const wantsPublicCardUpdates = (sub: { audience: string | null; preferences: PushNotificationPreference | null }) => {
+  if (normalizeSubscriberKind(sub.audience) === 'owner') {
+    const prefs = sub.preferences
+    if (!prefs) return true
+    return PUBLIC_CARD_PREF_FIELDS.some((field) => prefs[field])
+  }
+  return true
+}
+
 const subscriptionStatus = async (slug: string, endpoint?: string) => {
   const profile = await prisma.profile.findFirst({ where: { slug, isPublic: true } })
   if (!profile) throw new AppError(404, 'Profile not found')
@@ -403,9 +437,10 @@ const subscriptionStatus = async (slug: string, endpoint?: string) => {
     include: { preferences: true },
   })
 
+  const following = Boolean(sub && wantsPublicCardUpdates(sub))
   return {
-    subscribed: Boolean(sub),
-    preferences: sub ? preferencesToSnake(sub.preferences) : null,
+    subscribed: following,
+    preferences: following && sub ? preferencesToSnake(sub.preferences) : null,
   }
 }
 
@@ -452,16 +487,35 @@ const unsubscribe = async (input: { profile_slug?: string; profile_id?: string; 
   }
 
   const profile = await resolvePublicProfile(input)
-  const endpointHash = hashEndpoint(input.endpoint)
-  // Public "stop updates" only turns off FOLLOWER rows. If this endpoint is the card's
-  // owner device (owner unfollowing their own card), owner alerts must keep working —
-  // those are turned off from the backoffice, not from the public card.
-  const result = await prisma.pushSubscription.updateMany({
-    where: { profileId: profile.id, endpointHash, audience: { not: 'owner' } },
-    data: { isActive: false },
+  const endpointHash = hashEndpoint(input.endpoint.trim())
+  const rows = await prisma.pushSubscription.findMany({
+    where: { profileId: profile.id, endpointHash },
+    select: { id: true, audience: true },
   })
 
-  return { unsubscribed: true, count: result.count }
+  // Visitors who Allowed notifications are follower rows: turn the row off so this
+  // card cannot push to the device again. An owner device on the same browser keeps
+  // operational alerts (contact saved, repeat view, 1-on-1), but card updates and
+  // announcements are switched off.
+  const followerIds = rows.filter((row) => normalizeSubscriberKind(row.audience) !== 'owner').map((row) => row.id)
+  const ownerIds = rows.filter((row) => normalizeSubscriberKind(row.audience) === 'owner').map((row) => row.id)
+
+  if (followerIds.length) {
+    await prisma.pushSubscription.updateMany({
+      where: { id: { in: followerIds } },
+      data: { isActive: false },
+    })
+  }
+
+  for (const pushSubscriptionId of ownerIds) {
+    await prisma.pushNotificationPreference.upsert({
+      where: { pushSubscriptionId },
+      create: { pushSubscriptionId, ...publicCardUpdatesOff },
+      update: publicCardUpdatesOff,
+    })
+  }
+
+  return { unsubscribed: true, count: followerIds.length + ownerIds.length }
 }
 
 /** Same push endpoint under any profile — key mismatch / gone is device-wide. */
@@ -795,10 +849,18 @@ const sendToVisitorDevice = async (input: {
 }) => {
   const endpointHash = input.endpointHash?.trim()
   if (!endpointHash || !config.VAPID.PUBLIC_KEY || !config.VAPID.PRIVATE_KEY) return { sent: 0 }
-  const sub = await prisma.pushSubscription.findFirst({
-    where: { endpointHash, isActive: true },
-    orderBy: { lastUsedAt: 'desc' },
+  const onThisCard = await prisma.pushSubscription.findFirst({
+    where: { endpointHash, profileId: input.profileId },
+    include: { preferences: true },
   })
+  // Unfollow on this card must not fall through to a subscription saved on another card.
+  if (onThisCard && (!onThisCard.isActive || !wantsPublicCardUpdates(onThisCard))) return { sent: 0 }
+  const sub =
+    onThisCard ??
+    (await prisma.pushSubscription.findFirst({
+      where: { endpointHash, isActive: true },
+      orderBy: { lastUsedAt: 'desc' },
+    }))
   if (!sub || input.seenEndpoints?.has(sub.endpoint)) return { sent: 0 }
   const payload = await buildProfilePayload(input.profileId, input.partial, { allowPrivate: true })
   if (!payload) return { sent: 0 }
@@ -948,7 +1010,6 @@ const rotateEndpoint = async (input: {
       endpointHash: newHash,
       p256dh: input.keys.p256dh,
       auth: input.keys.auth,
-      isActive: true,
       lastUsedAt: new Date(),
     }
     if (oldHash === newHash) {
@@ -958,15 +1019,16 @@ const rotateEndpoint = async (input: {
     }
     const clash = await prisma.pushSubscription.findUnique({
       where: { profileId_endpointHash: { profileId: row.profileId, endpointHash: newHash } },
-      select: { id: true, audience: true },
+      select: { id: true, audience: true, isActive: true },
     })
     if (clash) {
       // New endpoint already saved on this card (client re-registered first): keep that row,
-      // never losing the owner role, and drop the dead one.
+      // never losing the owner role, and drop the dead one. An unfollowed row stays off.
       await prisma.pushSubscription.update({
         where: { id: clash.id },
         data: {
           ...keysAndState,
+          isActive: clash.isActive || row.isActive,
           audience: resolveStoredAudience(clash.audience, normalizeSubscriberKind(row.audience)),
         },
       })
