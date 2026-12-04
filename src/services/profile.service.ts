@@ -4852,6 +4852,7 @@ const createTeamNotice = async (
       ? input.mediaKind
       : undefined
   const mediaFields = mediaUrl && mediaKind ? { mediaUrl, mediaKind } : {}
+  const mediaMeta: Record<string, string> = mediaUrl && mediaKind ? { mediaUrl, mediaKind } : {}
   if (!text) throw new AppError(400, 'Announcement text is required')
 
   let recipientCount: number | undefined
@@ -4937,7 +4938,7 @@ const createTeamNotice = async (
             sendPush: '0',
             channel: 'inbox',
             topic: 'card',
-            ...mediaFields,
+            ...mediaMeta,
           },
         })
         .catch((error) => logger.error('Card owner backoffice notice failed', { targetProfileId, error }))
@@ -5052,7 +5053,7 @@ const createTeamNotice = async (
                 channel: 'inbox',
                 showPublic: '1',
                 sendPush: '0',
-                ...mediaFields,
+                ...mediaMeta,
               },
             })
             .catch((error) => logger.error('Card owner backoffice notice failed', { targetProfileId, error }))
