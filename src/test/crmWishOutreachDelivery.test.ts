@@ -102,6 +102,14 @@ describe('CRM Wish & Outreach exact-time and send-now delivery', () => {
   })
 })
 
+describe('Admin CRM wishes', () => {
+  it('lets staff send wishes to any lead in their CRM (no card-owner outreach 403)', () => {
+    assert.doesNotMatch(crmEventService, /assertAdminCanContactProfile/)
+    assert.match(crmEventService, /You can only create wishes for cards in your CRM scope/)
+    assert.match(crmEventService, /Lead is outside your CRM scope/)
+  })
+})
+
 describe('Schedule / event public push isolation', () => {
   it('does not browser-push guests for meeting schedule alerts', () => {
     assert.match(meetingService, /never public Web Push for schedules\/events/)
