@@ -55,6 +55,7 @@ type CrmEventRow = {
   meetLink: string | null
   createdAt: Date
   updatedAt: Date
+  reminderSentAt?: Date | null
 }
 
 export type CrmEventAttachment = {
@@ -248,6 +249,8 @@ function serializeCrmEvent(row: CrmEventRow) {
     time: row.time,
     startsAt: row.startsAt.toISOString(),
     timezone: row.timezone || DEFAULT_CAMPAIGN_TIMEZONE,
+    /** When the wish actually went out (null = still waiting). */
+    sentAt: row.reminderSentAt ? row.reminderSentAt.toISOString() : null,
     status: row.status as CrmEventStatus,
     description: row.description,
     scope: row.scope as CrmEventScope,

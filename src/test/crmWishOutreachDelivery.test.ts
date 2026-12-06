@@ -102,6 +102,12 @@ describe('CRM Wish & Outreach exact-time and send-now delivery', () => {
   })
 })
 
+describe('Wish cards: sent vs waiting', () => {
+  it('tells the app when a wish actually went out', () => {
+    assert.match(crmEventService, /sentAt: row\.reminderSentAt \? row\.reminderSentAt\.toISOString\(\) : null/)
+  })
+})
+
 describe('Admin CRM wishes', () => {
   it('lets staff send wishes to any lead in their CRM (no card-owner outreach 403)', () => {
     assert.doesNotMatch(crmEventService, /assertAdminCanContactProfile/)
