@@ -1,3 +1,4 @@
+import type { Prisma } from '../../generated/prisma/client'
 import config from '../configs/config'
 import authUtils from '../utils/auth.utils'
 import logger from '../utils/logger'
@@ -420,8 +421,188 @@ async function processMeetingReminders() {
   }
 }
 
+const crmEventDeliveryInclude = {
+  createdBy: { select: { id: true, email: true, name: true } },
+  guestUserData: { select: { email: true, fullName: true, phone: true } },
+} as const
+
+type CrmEventForDelivery = Prisma.CrmEventGetPayload<{ include: typeof crmEventDeliveryInclude }>
+
+/**
+ * Atomically take a due wish for delivery: only one caller (exact timer, sweep or the
+ * 5-minute safety cron) can win, so a wish is never sent twice.
+ */
+export async function claimCrmEventDelivery(id: string, now: Date = new Date()): Promise<boolean> {
+  const claimed = await prisma.crmEvent.updateMany({
+    where: { id, status: 'Scheduled', reminderSentAt: null, startsAt: { lte: now } },
+    data: { reminderSentAt: now },
+  })
+  return claimed.count === 1
+}
+
+/** Send one wish to its leads (email + SMS + their own devices) and confirm the card owner. */
+export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void> {
+  const attachments = crmEventService.parseAttachments(event.attachments)
+  const description = event.description?.trim() || ''
+  const tz = event.timezone || 'America/New_York'
+
+  const ownerProfileIds: string[] = []
+  if (event.scope === 'group') {
+    for (const profileId of parseGroupProfileIds(event.groupProfileIds)) ownerProfileIds.push(profileId)
+  }
+  if (event.profileId && !ownerProfileIds.includes(event.profileId)) ownerProfileIds.push(event.profileId)
+
+  const leadIds = (() => {
+    const raw = (event as { recipientLeadIds?: unknown }).recipientLeadIds
+    if (Array.isArray(raw)) return raw.map((id) => String(id || '').trim()).filter(Boolean)
+    if (event.guestUserDataId) return [event.guestUserDataId]
+    return []
+  })()
+
+  const leads = leadIds.length
+    ? await prisma.guestUserData.findMany({
+        where: { id: { in: leadIds } },
+        select: { id: true, email: true, fullName: true, phone: true, profileId: true },
+      })
+    : event.guestUserData
+      ? [
+          {
+            id: event.guestUserDataId || '',
+            email: event.guestUserData.email,
+            fullName: event.guestUserData.fullName,
+            // Single-lead wish: use the lead's phone so they get the SMS too (was always null).
+            phone: event.guestUserData.phone,
+            profileId: event.profileId,
+          },
+        ]
+      : []
+
+  const attachmentSummary = attachments.length
+    ? ` Includes ${attachments.length} attachment${attachments.length === 1 ? '' : 's'}.`
+    : ''
+  const messageSummary = description ? ` ${truncateForPush(description, 180)}` : ''
+  const ownerWishPush = wishOwnerDeliveredPush({
+    type: event.type,
+    leadCount: leads.length || 1,
+    date: event.date,
+    time: event.time,
+    timezone: tz,
+    description,
+  })
+  const confirmBody = `${ownerWishPush.body}${attachmentSummary}`
+
+  // Selected leads: email + SMS with a view link (never MMS photo/video — cheaper SMS rate).
+  const firstMediaUrl = attachments.find((row) => /^https?:\/\//i.test(row.url || ''))?.url || ''
+  const wishCard = event.profileId
+    ? await prisma.profile.findUnique({ where: { id: event.profileId }, select: { slug: true, name: true } })
+    : null
+  const wishCardUrl = wishCard?.slug
+    ? `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}/vCard/${encodeURIComponent(wishCard.slug)}`
+    : `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}`
+  const leadWishLink = firstMediaUrl || wishCardUrl
+
+  for (const lead of leads) {
+    const email = lead.email?.trim().toLowerCase() || ''
+    const name = lead.fullName?.trim() || event.recipientName?.trim() || 'there'
+    if (!email && !lead.phone) continue
+    const leadPush = wishLeadPush({
+      type: event.type,
+      host: event.host,
+      recipientName: name === 'there' ? null : name,
+      date: event.date,
+      time: event.time,
+      description,
+    })
+    const html = crmEventEmailHtml({
+      recipientName: name,
+      type: event.type,
+      host: event.host,
+      date: event.date,
+      time: event.time,
+      description,
+      attachments,
+    })
+    void exactOwnerNotifyService
+      .notifyVisitorChannels({
+        email: email || null,
+        phone: lead.phone,
+        title: leadPush.title,
+        body: `${leadPush.body} View: ${leadWishLink}`,
+        emailHtml: html,
+        smsTopic: 'Wish',
+        cardName: wishCard?.name || event.host || 'vBiz card',
+        cardUrl: leadWishLink,
+        pushType: 'meeting_alert',
+        allowPush: true,
+      })
+      .catch((error) => logger.error('CRM wish lead notify failed', { error, leadId: lead.id, crmEventId: event.id }))
+  }
+
+  // Card owner only: inbox + email + push + SMS (link to view wish — no MMS media).
+  const wishHref = buildOwnerBackofficePath('wish')
+  const wishAbsoluteUrl = `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}${wishHref}`
+  for (const profileId of ownerProfileIds) {
+    void exactOwnerNotifyService
+      .notifyExactCardOwnerInbox({
+        profileId,
+        title: ownerWishPush.title,
+        body: confirmBody,
+        category: 'event',
+        topic: 'crm',
+        eventKey: `crm_wish_delivered:${event.id}:${profileId}`,
+        href: wishHref,
+        sendEmail: true,
+        sendSms: true,
+        smsTopic: 'Wish',
+        smsDetail: `${event.type} wish was sent. Open the link to view it.`,
+        smsLinkUrl: wishAbsoluteUrl,
+        push: {
+          // One notification per device even when the owner has several cards in a group wish.
+          eventId: `crm_wish_delivered:${event.id}`,
+          title: ownerWishPush.title,
+          body: ownerWishPush.body,
+          type: 'meeting_alert',
+          url: wishHref,
+        },
+      })
+      .catch((error) => logger.error('CRM wish owner notify failed', { error, profileId, crmEventId: event.id }))
+  }
+
+  // Confirm the booker only when they are the responsible card owner — never staff admin copies.
+  const senderEmail = event.createdBy?.email?.trim().toLowerCase() || ''
+  if (senderEmail && event.createdBy) {
+    const ownerEmailSets = await Promise.all(ownerProfileIds.map((profileId) => resolveProfileEmails(profileId)))
+    const ownerEmails = new Set(ownerEmailSets.flatMap((entry) => entry.emails))
+    if (ownerEmails.has(senderEmail)) {
+      await notifyEmails(
+        [senderEmail],
+        `Your wish was delivered: ${event.type}`,
+        `Your ${event.type} was sent at ${event.date} ${event.time} (${tz}) to ${leads.length || 1} lead(s).${messageSummary}`,
+        {
+          crmEventId: event.id,
+          href: wishHref,
+          topic: 'crm',
+          userId: event.createdBy.id,
+        },
+        { sendPush: false }
+      )
+    }
+  }
+}
+
+/** Claim and deliver one wish by id. Returns false when it was not due, already sent, or cancelled. */
+export async function deliverCrmEventById(id: string): Promise<boolean> {
+  if (!(await claimCrmEventDelivery(id))) return false
+  const event = await prisma.crmEvent.findUnique({ where: { id }, include: crmEventDeliveryInclude })
+  if (!event) return false
+  await deliverCrmEvent(event)
+  logger.info('CRM wish delivered', { crmEventId: id, startsAt: event.startsAt.toISOString() })
+  return true
+}
+
 const CRM_EVENT_CATCHUP_DAYS = 7
 
+/** Safety net for wishes the exact scheduler missed (e.g. the server was down at send time). */
 async function processCrmEventReminders() {
   const now = new Date()
   const catchupFloor = new Date(now.getTime() - CRM_EVENT_CATCHUP_DAYS * 24 * 60 * 60 * 1000)
@@ -433,163 +614,16 @@ async function processCrmEventReminders() {
       startsAt: { gte: catchupFloor, lte: now },
     },
     take: 50,
-    include: {
-      createdBy: { select: { id: true, email: true, name: true } },
-      guestUserData: { select: { email: true, fullName: true, phone: true } },
-    },
+    select: { id: true },
   })
 
   for (const event of events) {
-    const attachments = crmEventService.parseAttachments(event.attachments)
-    const description = event.description?.trim() || ''
-    const tz = event.timezone || 'America/New_York'
-
-    const ownerProfileIds: string[] = []
-    if (event.scope === 'group') {
-      for (const profileId of parseGroupProfileIds(event.groupProfileIds)) ownerProfileIds.push(profileId)
+    // One bad wish must never block the others.
+    try {
+      await deliverCrmEventById(event.id)
+    } catch (error) {
+      logger.error('CRM wish delivery failed', { crmEventId: event.id, error })
     }
-    if (event.profileId && !ownerProfileIds.includes(event.profileId)) ownerProfileIds.push(event.profileId)
-
-    const leadIds = (() => {
-      const raw = (event as { recipientLeadIds?: unknown }).recipientLeadIds
-      if (Array.isArray(raw)) return raw.map((id) => String(id || '').trim()).filter(Boolean)
-      if (event.guestUserDataId) return [event.guestUserDataId]
-      return []
-    })()
-
-    const leads = leadIds.length
-      ? await prisma.guestUserData.findMany({
-          where: { id: { in: leadIds } },
-          select: { id: true, email: true, fullName: true, phone: true, profileId: true },
-        })
-      : event.guestUserData
-        ? [
-            {
-              id: event.guestUserDataId || '',
-              email: event.guestUserData.email,
-              fullName: event.guestUserData.fullName,
-              phone: null as string | null,
-              profileId: event.profileId,
-            },
-          ]
-        : []
-
-    const attachmentSummary = attachments.length
-      ? ` Includes ${attachments.length} attachment${attachments.length === 1 ? '' : 's'}.`
-      : ''
-    const messageSummary = description ? ` ${truncateForPush(description, 180)}` : ''
-    const ownerWishPush = wishOwnerDeliveredPush({
-      type: event.type,
-      leadCount: leads.length || 1,
-      date: event.date,
-      time: event.time,
-      timezone: tz,
-      description,
-    })
-    const confirmBody = `${ownerWishPush.body}${attachmentSummary}`
-
-    // Selected leads: email + SMS with a view link (never MMS photo/video — cheaper SMS rate).
-    const firstMediaUrl = attachments.find((row) => /^https?:\/\//i.test(row.url || ''))?.url || ''
-    const wishCard = event.profileId
-      ? await prisma.profile.findUnique({ where: { id: event.profileId }, select: { slug: true, name: true } })
-      : null
-    const wishCardUrl = wishCard?.slug
-      ? `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}/vCard/${encodeURIComponent(wishCard.slug)}`
-      : `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}`
-    const leadWishLink = firstMediaUrl || wishCardUrl
-
-    for (const lead of leads) {
-      const email = lead.email?.trim().toLowerCase() || ''
-      const name = lead.fullName?.trim() || event.recipientName?.trim() || 'there'
-      if (!email && !lead.phone) continue
-      const leadPush = wishLeadPush({
-        type: event.type,
-        host: event.host,
-        recipientName: name === 'there' ? null : name,
-        date: event.date,
-        time: event.time,
-        description,
-      })
-      const html = crmEventEmailHtml({
-        recipientName: name,
-        type: event.type,
-        host: event.host,
-        date: event.date,
-        time: event.time,
-        description,
-        attachments,
-      })
-      void exactOwnerNotifyService
-        .notifyVisitorChannels({
-          email: email || null,
-          phone: lead.phone,
-          title: leadPush.title,
-          body: `${leadPush.body} View: ${leadWishLink}`,
-          emailHtml: html,
-          smsTopic: 'Wish',
-          cardName: wishCard?.name || event.host || 'vBiz card',
-          cardUrl: leadWishLink,
-          pushType: 'meeting_alert',
-          allowPush: true,
-        })
-        .catch((error) => logger.error('CRM wish lead notify failed', { error, leadId: lead.id, crmEventId: event.id }))
-    }
-
-    // Card owner only: inbox + email + push + SMS (link to view wish — no MMS media).
-    const wishHref = buildOwnerBackofficePath('wish')
-    const wishAbsoluteUrl = `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}${wishHref}`
-    for (const profileId of ownerProfileIds) {
-      void exactOwnerNotifyService
-        .notifyExactCardOwnerInbox({
-          profileId,
-          title: ownerWishPush.title,
-          body: confirmBody,
-          category: 'event',
-          topic: 'crm',
-          eventKey: `crm_wish_delivered:${event.id}:${profileId}`,
-          href: wishHref,
-          sendEmail: true,
-          sendSms: true,
-          smsTopic: 'Wish',
-          smsDetail: `${event.type} wish was sent. Open the link to view it.`,
-          smsLinkUrl: wishAbsoluteUrl,
-          push: {
-            // One notification per device even when the owner has several cards in a group wish.
-            eventId: `crm_wish_delivered:${event.id}`,
-            title: ownerWishPush.title,
-            body: ownerWishPush.body,
-            type: 'meeting_alert',
-            url: wishHref,
-          },
-        })
-        .catch((error) => logger.error('CRM wish owner notify failed', { error, profileId, crmEventId: event.id }))
-    }
-
-    // Confirm the booker only when they are the responsible card owner — never staff admin copies.
-    const senderEmail = event.createdBy?.email?.trim().toLowerCase() || ''
-    if (senderEmail && event.createdBy) {
-      const ownerEmailSets = await Promise.all(ownerProfileIds.map((profileId) => resolveProfileEmails(profileId)))
-      const ownerEmails = new Set(ownerEmailSets.flatMap((entry) => entry.emails))
-      if (ownerEmails.has(senderEmail)) {
-        await notifyEmails(
-          [senderEmail],
-          `Your wish was delivered: ${event.type}`,
-          `Your ${event.type} was sent at ${event.date} ${event.time} (${tz}) to ${leads.length || 1} lead(s).${messageSummary}`,
-          {
-            crmEventId: event.id,
-            href: wishHref,
-            topic: 'crm',
-            userId: event.createdBy.id,
-          },
-          { sendPush: false }
-        )
-      }
-    }
-
-    await prisma.crmEvent.update({
-      where: { id: event.id },
-      data: { reminderSentAt: now },
-    })
   }
 }
 
@@ -659,16 +693,27 @@ async function processScheduleSmsReminders(leadMinutes: number) {
   }
 }
 
+/** Run one reminder step; a failure is logged and never stops the steps after it. */
+async function runStep(name: string, step: () => Promise<void>) {
+  try {
+    await step()
+  } catch (error) {
+    logger.error(`CRM reminder step failed: ${name}`, error)
+  }
+}
+
 export async function runCrmReminders() {
   const leadMinutes = config.CRM_REMINDER_CRON.LEAD_MINUTES
-  await processWorkNoteReminders(leadMinutes)
-  await processMeetingReminders()
-  await processCrmEventReminders()
-  await processScheduleSmsReminders(leadMinutes)
+  // Wishes first: they are the time-critical sends.
+  await runStep('wishes', processCrmEventReminders)
+  await runStep('meetings', processMeetingReminders)
+  await runStep('work notes', () => processWorkNoteReminders(leadMinutes))
+  await runStep('schedule sms', () => processScheduleSmsReminders(leadMinutes))
 }
 
 const crmReminderService = {
   runCrmReminders,
+  deliverCrmEventById,
 }
 
 export default crmReminderService

@@ -9,6 +9,8 @@ const crmEventService = readFileSync(join(here, '../services/crmEvent.service.ts
 const reminderService = readFileSync(join(here, '../services/crmReminder.service.ts'), 'utf8')
 const meetingService = readFileSync(join(here, '../services/meeting.service.ts'), 'utf8')
 const exactOwnerNotify = readFileSync(join(here, '../services/exactOwnerNotify.service.ts'), 'utf8')
+const wishScheduler = readFileSync(join(here, '../services/crmWishScheduler.ts'), 'utf8')
+const serverSource = readFileSync(join(here, '../server.ts'), 'utf8')
 
 describe('CRM Wish & Outreach delivery timing', () => {
   it('does not deliver wish email/push to leads on create — only schedules and confirms the owner', () => {
@@ -53,6 +55,50 @@ describe('CRM Wish & Outreach delivery timing', () => {
     assert.match(reminderService, /showPublic: '0'/)
     assert.match(reminderService, /onlyBackoffice: '1'/)
     assert.match(reminderService, /allowPush = options\?\.sendPush === true/)
+  })
+})
+
+describe('CRM Wish & Outreach exact-time and send-now delivery', () => {
+  it('claims a wish atomically before sending, so it is never sent twice', () => {
+    assert.match(reminderService, /export async function claimCrmEventDelivery/)
+    assert.match(
+      reminderService,
+      /updateMany\(\{\s*where: \{ id, status: 'Scheduled', reminderSentAt: null, startsAt: \{ lte: now \} \}/
+    )
+    const byId = reminderService.slice(reminderService.indexOf('export async function deliverCrmEventById'))
+    assert.ok(byId.indexOf('claimCrmEventDelivery(id)') < byId.indexOf('deliverCrmEvent(event)'))
+  })
+
+  it('one failing reminder step or wish never blocks the others', () => {
+    assert.match(reminderService, /async function runStep\(/)
+    assert.match(reminderService, /runStep\('wishes', processCrmEventReminders\)/)
+    assert.match(reminderService, /CRM wish delivery failed/)
+  })
+
+  it('texts a single-lead wish to the lead phone (was always null)', () => {
+    assert.match(reminderService, /phone: event\.guestUserData\.phone/)
+    assert.doesNotMatch(reminderService, /phone: null as string \| null/)
+  })
+
+  it('arms an exact timer on create, re-arms on reschedule and cancels on delete', () => {
+    assert.match(crmEventService, /if \(status === 'Scheduled'\) armCrmWish\(row\.id, startsAt\)/)
+    assert.match(crmEventService, /armCrmWish\(row\.id, row\.startsAt\)/)
+    assert.match(crmEventService, /cancelCrmWishTimer\(id\)/)
+    assert.match(wishScheduler, /ARM_WINDOW_MS = 2 \* 60_000/)
+    assert.match(wishScheduler, /SWEEP_EVERY_MS = 30_000/)
+    assert.match(serverSource, /startCrmWishScheduler\(\)/)
+  })
+
+  it('"send now" delivers immediately without "scheduled" notices', () => {
+    assert.match(crmEventService, /const sendNow = input\.sendNow === true/)
+    assert.match(crmEventService, /zonedNowDateTime\(timezone\)/)
+    assert.match(crmEventService, /for \(const profileId of sendNow \? \[\] : targetProfileIds\)/)
+    assert.match(crmEventService, /status === 'Scheduled' && !sendNow\) \{\n\s*void smsService\.notifyScheduleCreated/)
+  })
+
+  it('rejects an unreadable send time instead of sending at midnight', () => {
+    assert.match(crmEventService, /isValidScheduleTime\(when\.time\)/)
+    assert.match(crmEventService, /Enter a valid send time/)
   })
 })
 
