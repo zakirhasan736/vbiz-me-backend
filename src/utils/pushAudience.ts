@@ -212,3 +212,68 @@ export function userMatchesSpecificAnnouncement(input: {
   if (metaUserId || metaProfileId) return false
   return Boolean(email && targetEmails.includes(email))
 }
+
+type OwnerDeviceRow = { endpointHash: string; updatedAt: Date }
+
+/**
+ * Which devices to drop from a member card's owner alerts because they belong to the corporate
+ * parent. A phone can hold owner rows for both (someone signed into the company account and into
+ * their own member account on it). Every back-office visit refreshes that device's rows, so the
+ * account that registered most recently is the one using the phone: drop it only when the
+ * corporate registration is newer. Before, any overlap dropped the member's own phone.
+ */
+export function corporateBlockedEndpointHashes(
+  directOwnerRows: OwnerDeviceRow[],
+  corporateRows: OwnerDeviceRow[]
+): Set<string> {
+  const latest = (rows: OwnerDeviceRow[]) => {
+    const map = new Map<string, number>()
+    for (const row of rows) {
+      const at = row.updatedAt.getTime()
+      if (at > (map.get(row.endpointHash) ?? -Infinity)) map.set(row.endpointHash, at)
+    }
+    return map
+  }
+  const direct = latest(directOwnerRows)
+  const blocked = new Set<string>()
+  for (const [hash, corporateAt] of latest(corporateRows)) {
+    const directAt = direct.get(hash)
+    if (directAt === undefined || corporateAt > directAt) blocked.add(hash)
+  }
+  return blocked
+}
+
+/**
+ * Apple's VAPID JWT must name a contact as "mailto:name@domain" or an https URL that is not
+ * localhost; otherwise Apple rejects every push with BadJwtToken. Repair or replace bad values.
+ */
+export function normalizeVapidSubject(raw: string | null | undefined, fallback = 'mailto:admin@vbizme.com'): string {
+  const value = (raw || '').trim()
+  const mailto = value.match(/^mailto:\s*([^\s@]+@[^\s@]+\.[^\s@]+)$/i)
+  if (mailto) return `mailto:${mailto[1]}`
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return `mailto:${value}`
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'https:' && !/^(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(url.hostname)) return value
+  } catch {
+    /* not a URL */
+  }
+  return fallback
+}
+
+/**
+ * Apple / browser push rejections caused by OUR server (signature, clock, contact address), not
+ * by the device. Treating these as "device gone" switched off every iPhone at once.
+ */
+export function isServerSidePushRejection(body: string): boolean {
+  return /BadJwtToken|ExpiredJwtToken|InvalidProviderToken|MissingProviderToken|BadVapid|InvalidJwt/i.test(body)
+}
+
+/** The device's subscription is gone or belongs to another key: stop sending to it. */
+export function isDeadPushResponse(statusCode: number | undefined, body: string): boolean {
+  if (isServerSidePushRejection(body)) return false
+  if (statusCode === 404 || statusCode === 410 || statusCode === 403) return true
+  if (statusCode === 400 && /VapidPkHashMismatch|BadDeviceToken|Invalid|Expired|Unauthorized/i.test(body)) return true
+  if (statusCode === 401 && /Vapid|Unauthorized|Jwt/i.test(body)) return true
+  return false
+}

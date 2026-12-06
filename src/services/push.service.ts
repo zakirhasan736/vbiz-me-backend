@@ -11,8 +11,12 @@ import { prisma } from '../utils/prisma'
 import { retryOnUniqueConflict } from '../utils/prismaErrors'
 import {
   cardChangeAlsoReachesSavers,
+  corporateBlockedEndpointHashes,
   defaultPushDeliveryAudience,
   excludedCorporateOwnerId,
+  isDeadPushResponse,
+  isServerSidePushRejection,
+  normalizeVapidSubject,
   ownerDeviceCardWhere,
   resolveStoredAudience,
   skipsPublicProfileGate,
@@ -92,7 +96,14 @@ const ensureVapid = () => {
   if (!publicKey || !privateKey) {
     throw new AppError(500, 'VAPID keys are not configured on the server.')
   }
-  webpush.setVapidDetails(config.VAPID.SUBJECT, publicKey, privateKey)
+  const subject = normalizeVapidSubject(config.VAPID.SUBJECT)
+  if (subject !== (config.VAPID.SUBJECT || '').trim()) {
+    logger.warn('VAPID_SUBJECT is not a valid mailto:/https contact; Apple rejects pushes signed with it', {
+      configured: config.VAPID.SUBJECT,
+      using: subject,
+    })
+  }
+  webpush.setVapidDetails(subject, publicKey, privateKey)
   vapidConfigured = true
   logger.info(`Web push VAPID ready (public key suffix …${publicKey.slice(-8)})`)
 }
@@ -531,15 +542,6 @@ const deactivateEndpointEverywhere = async (endpoint: string, reason: string) =>
   return result.count
 }
 
-const isDeadPushStatus = (statusCode: number | undefined, body: string) => {
-  if (statusCode === 404 || statusCode === 410 || statusCode === 403) return true
-  if (statusCode === 400 && /VapidPkHashMismatch|BadJwtToken|Invalid|Expired|Unauthorized/i.test(body)) {
-    return true
-  }
-  if (statusCode === 401 && /Vapid|Unauthorized|Jwt/i.test(body)) return true
-  return false
-}
-
 const sendOne = async (sub: { id: string; endpoint: string; p256dh: string; auth: string }, payload: PushPayload) => {
   ensureVapid()
   try {
@@ -567,7 +569,16 @@ const sendOne = async (sub: { id: string; endpoint: string; p256dh: string; auth
     // Apple returns 400 VapidPkHashMismatch when the subscription was created with a
     // different VAPID public key than the server is signing with — treat as dead.
     const vapidMismatch = Boolean(statusCode === 400 && /VapidPkHashMismatch/i.test(body))
-    if (isDeadPushStatus(statusCode, body)) {
+    if (isServerSidePushRejection(body)) {
+      // Our signature was refused (VAPID subject, keys or server clock). The device is fine:
+      // keep it, and fix the server — before, this switched off every iPhone at once.
+      logger.error('Web push rejected for a server-side reason; device kept active', {
+        statusCode,
+        body: body.slice(0, 300),
+      })
+      return false
+    }
+    if (isDeadPushResponse(statusCode, body)) {
       const reason = vapidMismatch ? 'VAPID key mismatch' : `HTTP ${statusCode ?? 'unknown'}`
       await deactivateEndpointEverywhere(sub.endpoint, reason)
       return false
@@ -779,9 +790,13 @@ const sendToProfile = async (
       if (corporateCards.length) {
         const corporateDevices = await prisma.pushSubscription.findMany({
           where: { profileId: { in: corporateCards.map((row) => row.id) }, isActive: true, audience: 'owner' },
-          select: { endpointHash: true },
+          select: { endpointHash: true, updatedAt: true },
         })
-        const blocked = new Set(corporateDevices.map((row) => row.endpointHash))
+        // Keep the member's own phone even if the company account was once signed in on it.
+        const blocked = corporateBlockedEndpointHashes(
+          subscriptions.filter((row) => row.audience === 'owner'),
+          corporateDevices
+        )
         if (blocked.size) {
           for (let index = subscriptions.length - 1; index >= 0; index -= 1) {
             const sub = subscriptions[index]
