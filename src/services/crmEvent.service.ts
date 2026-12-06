@@ -1,7 +1,5 @@
 import type { Prisma } from '../../generated/prisma/client'
-import { isStaffRole } from '../constants/userRole'
 import AppError from '../error/AppError'
-import { assertAdminCanContactProfile } from '../utils/adminOutreachAccess'
 import { writeAuditLog } from '../utils/auditLog'
 import { guestSaveCrmContactableWhere } from '../utils/crmLeadOrigin'
 import {
@@ -222,7 +220,7 @@ async function resolveWishLeadIds(
 }
 
 async function assertCanCreateEvent(
-  actor: CrmActor,
+  _actor: CrmActor,
   access: CrmAccessContext,
   normalized: Awaited<ReturnType<typeof normalizeCreateInput>>
 ) {
@@ -236,11 +234,9 @@ async function assertCanCreateEvent(
     }
   }
 
-  if (isStaffRole(actor.role)) {
-    for (const profileId of targetProfileIds) {
-      await assertAdminCanContactProfile(actor.id, profileId)
-    }
-  }
+  // No admin-outreach card-owner rule here: a wish goes to the card's LEADS (the people in the
+  // CRM list), not to the card owner. Staff already see every lead in their CRM, and blocking
+  // portfolio / team-member cards returned 403 for admins sending from the admin CRM.
 }
 
 function serializeCrmEvent(row: CrmEventRow) {
@@ -714,12 +710,8 @@ const update = async (actor: CrmActor, access: CrmAccessContext, id: string, inp
   if (!existing) throw new AppError(404, 'Event not found')
   await assertCanManageEvent(access, existing)
 
-  if (input.profileId) {
-    assertRequestedProfileInScope(access, input.profileId)
-    if (isStaffRole(actor.role)) {
-      await assertAdminCanContactProfile(actor.id, input.profileId)
-    }
-  }
+  // Same as create: wishes go to leads, so only the CRM scope applies (no card-owner outreach rule).
+  if (input.profileId) assertRequestedProfileInScope(access, input.profileId)
 
   const nextDate = input.date ?? existing.date
   const nextTime = input.time ?? existing.time
