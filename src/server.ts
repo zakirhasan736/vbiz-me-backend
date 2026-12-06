@@ -10,6 +10,7 @@ import { startCardChangeHistoryCron } from './bootstrap/startCardChangeHistoryCr
 import { startCrmReminderCron } from './bootstrap/startCrmReminderCron'
 import { startMediaHealthCron } from './bootstrap/startMediaHealthCron'
 import config from './configs/config'
+import { startCrmWishScheduler } from './services/crmWishScheduler'
 import logger from './utils/logger'
 import { prisma } from './utils/prisma'
 import { attachSocket } from './utils/socket'
@@ -29,6 +30,7 @@ const main = async () => {
     startBirthdayWishCron()
     startBillingTrialCron()
     startCrmReminderCron()
+    startCrmWishScheduler()
     startCardChangeHistoryCron()
     startMediaHealthCron()
 
