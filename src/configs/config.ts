@@ -271,7 +271,7 @@ export default {
   },
   GEMINI: {
     API_KEY: (GEMINI_API_KEY || '').trim() || undefined,
-    LIVE_MODEL: (GEMINI_LIVE_MODEL || 'gemini-3.1-flash-live-preview').trim(),
+    LIVE_MODEL: (GEMINI_LIVE_MODEL || 'gemini-3.8-live').trim(),
   },
   OPENAI_TAB_FILL_MODEL: (OPENAI_TAB_FILL_MODEL || 'gpt-4o').trim(),
   APPLE_WALLET: {
