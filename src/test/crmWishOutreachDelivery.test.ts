@@ -86,12 +86,18 @@ describe('CRM Wish & Outreach exact-time and send-now delivery', () => {
     assert.match(crmEventService, /cancelCrmWishTimer\(id\)/)
     assert.match(wishScheduler, /ARM_WINDOW_MS = 2 \* 60_000/)
     assert.match(wishScheduler, /SWEEP_EVERY_MS = 30_000/)
+    assert.match(wishScheduler, /async function waitUntil/)
+    assert.match(reminderService, /Play audio/)
+    assert.match(reminderService, /Play video/)
+    assert.match(reminderService, /View image/)
+    assert.match(reminderService, /fitWishSms/)
     assert.match(serverSource, /startCrmWishScheduler\(\)/)
   })
 
   it('"send now" delivers immediately without "scheduled" notices', () => {
     assert.match(crmEventService, /const sendNow = input\.sendNow === true/)
     assert.match(crmEventService, /zonedNowDateTime\(timezone\)/)
+    assert.match(crmEventService, /deliverCrmEventById\(row\.id\)/)
     assert.match(crmEventService, /for \(const profileId of sendNow \? \[\] : targetProfileIds\)/)
     assert.match(crmEventService, /status === 'Scheduled' && !sendNow\) \{\n\s*void smsService\.notifyScheduleCreated/)
   })

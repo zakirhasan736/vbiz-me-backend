@@ -19,8 +19,26 @@ const CATCHUP_MS = 7 * 24 * 60 * 60_000
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 let started = false
 
+/** Wait until `startsAt`. A timer that fires a moment early must not miss the claim. */
+async function waitUntil(startsAtMs: number) {
+  let remaining = startsAtMs - Date.now()
+  while (remaining > 20) {
+    await new Promise((resolve) => setTimeout(resolve, remaining - 10))
+    remaining = startsAtMs - Date.now()
+  }
+  while (Date.now() < startsAtMs) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
 async function fire(id: string) {
   try {
+    const row = await prisma.crmEvent.findUnique({
+      where: { id },
+      select: { startsAt: true, status: true, reminderSentAt: true },
+    })
+    if (!row || row.reminderSentAt || row.status !== 'Scheduled') return
+    await waitUntil(row.startsAt.getTime())
     // Imported lazily: the reminder service imports the CRM event service, which imports this file.
     const { deliverCrmEventById } = await import('./crmReminder.service')
     await deliverCrmEventById(id)
@@ -42,7 +60,6 @@ export function cancelCrmWishTimer(id: string) {
  */
 export function armCrmWish(id: string, startsAt: Date) {
   cancelCrmWishTimer(id)
-  if (!config.CRM_REMINDER_CRON.ENABLED) return
   const delay = startsAt.getTime() - Date.now()
   if (!Number.isFinite(delay) || delay > ARM_WINDOW_MS) return
   const timer = setTimeout(
@@ -73,13 +90,12 @@ export async function sweepCrmWishes(now: Date = new Date()) {
   }
 }
 
-/** Start the sweep. Safe to call once at boot; runs only where the reminder cron runs. */
+/** Start the sweep. Safe to call once at boot. Exact wish timers run even if the 5-minute cron is off. */
 export function startCrmWishScheduler() {
   if (started) return
   started = true
   if (!config.CRM_REMINDER_CRON.ENABLED) {
-    logger.info('CRM wish scheduler disabled (CRM_REMINDER_CRON_ENABLED=false)')
-    return
+    logger.info('CRM reminder cron is off; wish scheduler still arms exact send times')
   }
   const sweep = () => {
     void sweepCrmWishes().catch((error) => logger.error('CRM wish sweep failed', error))

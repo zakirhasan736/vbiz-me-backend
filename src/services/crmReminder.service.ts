@@ -92,6 +92,33 @@ function truncateForPush(value: string, max = 140): string {
   return `${trimmed.slice(0, Math.max(0, max - 1)).trimEnd()}…`
 }
 
+/** Keep every media URL in the SMS. Shorten the wish text before any link is cut off. */
+function fitWishSms(input: { topic: string; cardName: string; detail: string; urls: string[] }) {
+  const cardName = input.cardName.replace(/\s+/g, ' ').trim() || 'vBiz card'
+  const urls = input.urls.map((url) => url.trim()).filter((url) => /^https?:\/\//i.test(url))
+  const linkBlock = urls.join('\n')
+  let detail = input.detail.replace(/\s+/g, ' ').trim()
+  const wrap = (text: string) =>
+    `vBiz Me LLC\n${input.topic}: ${text}\nCard: ${cardName}\n${linkBlock}\nReply STOP to unsubscribe.`
+  while (detail.length > 24 && wrap(detail).length > 320) {
+    const next = `${detail.slice(0, Math.max(24, detail.length - 16)).trimEnd()}…`
+    if (next.length >= detail.length) {
+      detail = detail.slice(0, 24)
+      break
+    }
+    detail = next
+  }
+  return { detail, cardUrl: linkBlock }
+}
+
+function attachmentActionLabel(file: { fileName: string; resourceType?: string | null; mimeType?: string | null }) {
+  const kind = `${file.resourceType || ''} ${file.mimeType || ''} ${file.fileName || ''}`.toLowerCase()
+  if (kind.includes('audio')) return 'Play audio'
+  if (kind.includes('video')) return 'Play video'
+  if (kind.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg|heic)$/i.test(file.fileName || '')) return 'View image'
+  return 'Open file'
+}
+
 function crmEventEmailHtml(input: {
   recipientName: string
   type: string
@@ -99,7 +126,7 @@ function crmEventEmailHtml(input: {
   date: string
   time: string
   description?: string | null
-  attachments: { url: string; fileName: string; resourceType?: string | null }[]
+  attachments: { url: string; fileName: string; resourceType?: string | null; mimeType?: string | null }[]
 }) {
   const description = input.description?.trim()
   const descriptionBlock = description
@@ -113,14 +140,10 @@ function crmEventEmailHtml(input: {
     ? [
         '<p style="margin:16px 0 8px"><strong>Attachments</strong></p>',
         '<ul style="padding-left:18px;margin:0">',
-        ...input.attachments.map(
-          (file) =>
-            `<li style="margin:4px 0"><a href="${escapeHtml(file.url)}" style="color:#be123c;text-decoration:none">${escapeHtml(file.fileName)}</a>${
-              file.resourceType
-                ? ` <span style="color:#64748b;font-size:12px">(${escapeHtml(file.resourceType)})</span>`
-                : ''
-            }</li>`
-        ),
+        ...input.attachments.map((file) => {
+          const action = attachmentActionLabel(file)
+          return `<li style="margin:4px 0"><a href="${escapeHtml(file.url)}" target="_blank" rel="noopener noreferrer" style="color:#be123c;text-decoration:none">${escapeHtml(action)}</a> <span style="color:#64748b;font-size:12px">(${escapeHtml(file.fileName)})</span></li>`
+        }),
         '</ul>',
       ].join('')
     : ''
@@ -491,8 +514,9 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
   })
   const confirmBody = `${ownerWishPush.body}${attachmentSummary}`
 
-  // Selected leads: email + SMS with a view link (never MMS photo/video — cheaper SMS rate).
-  const firstMediaUrl = attachments.find((row) => /^https?:\/\//i.test(row.url || ''))?.url || ''
+  // Selected leads: email + SMS with a browser link per file (never MMS — cheaper SMS rate).
+  const mediaUrls = attachments.map((row) => row.url.trim()).filter((url) => /^https?:\/\//i.test(url))
+  const firstMediaUrl = mediaUrls[0] || ''
   const wishCard = event.profileId
     ? await prisma.profile.findUnique({ where: { id: event.profileId }, select: { slug: true, name: true } })
     : null
@@ -522,6 +546,12 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
       description,
       attachments,
     })
+    const wishSms = fitWishSms({
+      topic: 'Wish',
+      cardName: wishCard?.name || event.host || 'vBiz card',
+      detail: description || leadPush.body,
+      urls: mediaUrls.length ? mediaUrls : [leadWishLink],
+    })
     void exactOwnerNotifyService
       .notifyVisitorChannels({
         email: email || null,
@@ -530,8 +560,9 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         body: `${leadPush.body} View: ${leadWishLink}`,
         emailHtml: html,
         smsTopic: 'Wish',
+        smsDetail: wishSms.detail,
         cardName: wishCard?.name || event.host || 'vBiz card',
-        cardUrl: leadWishLink,
+        cardUrl: wishSms.cardUrl,
         pushType: 'meeting_alert',
         allowPush: true,
       })
@@ -541,6 +572,12 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
   // Card owner only: inbox + email + push + SMS (link to view wish — no MMS media).
   const wishHref = buildOwnerBackofficePath('wish')
   const wishAbsoluteUrl = `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}${wishHref}`
+  const ownerSms = fitWishSms({
+    topic: 'Wish',
+    cardName: wishCard?.name || event.host || 'vBiz card',
+    detail: `${event.type} wish was sent.`,
+    urls: mediaUrls.length ? mediaUrls : [wishAbsoluteUrl],
+  })
   for (const profileId of ownerProfileIds) {
     void exactOwnerNotifyService
       .notifyExactCardOwnerInbox({
@@ -554,8 +591,8 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         sendEmail: true,
         sendSms: true,
         smsTopic: 'Wish',
-        smsDetail: `${event.type} wish was sent. Open the link to view it.`,
-        smsLinkUrl: wishAbsoluteUrl,
+        smsDetail: ownerSms.detail,
+        smsLinkUrl: mediaUrls.length ? ownerSms.cardUrl : wishAbsoluteUrl,
         push: {
           // One notification per device even when the owner has several cards in a group wish.
           eventId: `crm_wish_delivered:${event.id}`,

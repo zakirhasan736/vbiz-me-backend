@@ -14,10 +14,7 @@ function assertScheduleAccess(user: Express.User) {
 }
 
 function assertCreateMeetingAccess(user: Express.User) {
-  if (isStaffRole(user.role)) {
-    assertScheduleAccess(user)
-    return
-  }
+  if (isStaffRole(user.role)) return
   if (user.role === 'vcard-owner' || user.role === 'corporate-owner') return
   throw new AppError(403, 'FORBIDDEN ACCESS')
 }

@@ -460,6 +460,8 @@ export async function notifyVisitorChannels(opts: {
   body: string
   emailHtml?: string
   smsTopic?: SmsTopic
+  /** SMS body. Falls back to `body` (push copy) when omitted. */
+  smsDetail?: string
   cardName?: string
   cardUrl?: string
   /** Destination opened from recipient Web Push (usually the source public card). */
@@ -505,7 +507,7 @@ export async function notifyVisitorChannels(opts: {
       topic: opts.smsTopic,
       cardName: opts.cardName || 'vBiz card',
       cardUrl: opts.cardUrl || '',
-      detail: opts.body,
+      detail: opts.smsDetail || opts.body,
     })
   }
 }

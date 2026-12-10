@@ -723,17 +723,6 @@ const create = async (actor: Actor, input: CreateMeetingInput, actorRole?: strin
   const normalized = await normalizeCreateInput(input)
   await assertOwnerCanCreateMeeting(actor.id, actorRole, input, normalized)
 
-  if (isStaffRole(actorRole)) {
-    if (normalized.profileId) {
-      await assertAdminCanContactProfile(actor.id, normalized.profileId)
-    }
-    if (normalized.scope === 'group') {
-      for (const profileId of normalized.groupProfileIds) {
-        await assertAdminCanContactProfile(actor.id, profileId)
-      }
-    }
-  }
-
   const status = input.status ?? 'Scheduled'
   const timezone = DEFAULT_CAMPAIGN_TIMEZONE
   const startsAt = computeStartsAt(input.date, input.time, timezone)

@@ -84,16 +84,15 @@ describe('CRM access scope', () => {
     assert.equal(resolveCrmScopeKind('vcard-owner'), 'single')
   })
 
-  it('lets super-admin use CRM without module flags', () => {
+  it('lets every admin use CRM, including wish outreach, without a leads-module flag', () => {
     assert.doesNotThrow(() => assertCrmStaffAuthorization({ role: 'super-admin', allowedModules: [] }))
-  })
-
-  it('lets an admin with the leads module use CRM', () => {
     assert.doesNotThrow(() => assertCrmStaffAuthorization({ role: 'admin', allowedModules: ['leads', 'dashboard'] }))
+    assert.doesNotThrow(() => assertCrmStaffAuthorization({ role: 'admin', allowedModules: [] }))
+    assert.doesNotThrow(() => assertCrmStaffAuthorization({ role: 'admin', allowedModules: ['dashboard', 'support'] }))
   })
 
-  it('denies an admin without the leads module', () => {
-    assertForbidden(() => assertCrmStaffAuthorization({ role: 'admin', allowedModules: ['dashboard', 'support'] }))
+  it('does not open CRM staff scope to a card owner', () => {
+    assertForbidden(() => assertCrmStaffAuthorization({ role: 'vcard-owner', allowedModules: ['leads'] }))
   })
 
   it('does not treat card-user role as company-wide CRM', () => {

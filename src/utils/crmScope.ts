@@ -1,7 +1,6 @@
 import type { Prisma } from '../../generated/prisma/client'
 import { isStaffRole } from '../constants/userRole'
 import AppError from '../error/AppError'
-import { assertModule } from './adminAccess'
 
 export type CrmScopeKind = 'admin' | 'corporate' | 'single'
 
@@ -17,7 +16,7 @@ export type CrmActor = {
   allowedModules?: string[] | null
 }
 
-/** Staff CRM uses the existing Admin Leads module. Super-admin always passes. */
+/** Kept for callers that still name the leads module. CRM itself is open to every admin. */
 export const CRM_STAFF_MODULE = 'leads' as const
 
 export function resolveCrmScopeKind(role: string): CrmScopeKind {
@@ -26,8 +25,10 @@ export function resolveCrmScopeKind(role: string): CrmScopeKind {
   return 'single'
 }
 
+/** Admin and super-admin can use every CRM feature, including wish outreach to all leads. */
 export function assertCrmStaffAuthorization(actor: Pick<CrmActor, 'role' | 'allowedModules'>): void {
-  assertModule(actor.role, actor.allowedModules, CRM_STAFF_MODULE)
+  if (isStaffRole(actor.role)) return
+  throw new AppError(403, 'FORBIDDEN ACCESS')
 }
 
 /**

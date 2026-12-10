@@ -75,7 +75,7 @@ describe('Owner text-alert moments', () => {
 
   it('texts owners for wishes with a view link (no MMS)', () => {
     assert.match(crmReminder, /smsTopic:\s*'Wish'/)
-    assert.match(crmReminder, /smsLinkUrl:\s*wishAbsoluteUrl/)
+    assert.match(crmReminder, /smsLinkUrl: mediaUrls\.length \? ownerSms\.cardUrl : wishAbsoluteUrl/)
     assert.match(crmReminder, /leadWishLink/)
   })
 

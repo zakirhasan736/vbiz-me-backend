@@ -194,13 +194,23 @@ async function resolveWishLeadIds(
         : { profileId: { in: access.profileIds.length ? access.profileIds : ['__none__'] } }),
       ...guestSaveCrmContactableWhere(),
     }
-    const leads = await prisma.guestUserData.findMany({
-      where,
-      select: { id: true },
-      take: 500,
-      orderBy: { createdAt: 'desc' },
-    })
-    return leads.map((lead) => lead.id)
+    // Admin scope is profileIds === null, so this is every contactable lead in CRM.
+    const ids: string[] = []
+    let cursor: string | undefined
+    while (ids.length < 5000) {
+      const batch = await prisma.guestUserData.findMany({
+        where,
+        select: { id: true },
+        take: 500,
+        orderBy: { id: 'asc' },
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      })
+      for (const lead of batch) ids.push(lead.id)
+      if (batch.length < 500) break
+      cursor = batch[batch.length - 1]?.id
+      if (!cursor) break
+    }
+    return ids
   }
 
   if (normalized.explicitLeadIds.length) {
@@ -217,6 +227,21 @@ async function resolveWishLeadIds(
   }
 
   if (input.guestUserDataId?.trim()) return [input.guestUserDataId.trim()]
+
+  // Single wish aimed at a card (no specific lead picked): that card's saved leads receive it.
+  if (normalized.scope === 'one_to_one' && normalized.profileId) {
+    const leads = await prisma.guestUserData.findMany({
+      where: {
+        profileId: normalized.profileId,
+        ...guestSaveCrmContactableWhere(),
+      },
+      select: { id: true },
+      take: 500,
+      orderBy: { createdAt: 'desc' },
+    })
+    return leads.map((lead) => lead.id)
+  }
+
   return []
 }
 
@@ -521,9 +546,11 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
   const attachments = normalizeAttachments(input.attachments)
   let primaryProfileId = normalized.profileId
   const recipientLeadIds = await resolveWishLeadIds(access, normalized, input)
-  if (!recipientLeadIds.length && normalized.scope !== 'global') {
-    // Single/grouped must have leads; global may be empty if CRM has no leads yet.
+  if (!recipientLeadIds.length && normalized.scope === 'group') {
     throw new AppError(400, 'Select at least one CRM lead for this wish')
+  }
+  if (!recipientLeadIds.length && normalized.scope === 'one_to_one' && !primaryProfileId) {
+    throw new AppError(400, 'Select a CRM lead or a card for this wish')
   }
   if (normalized.scope === 'global' && !recipientLeadIds.length) {
     throw new AppError(400, 'No CRM leads found to include in this global wish')
@@ -577,8 +604,16 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
     },
   })
 
-  // Arm the exact-time send right away (a "send now" wish goes out immediately).
-  if (status === 'Scheduled') armCrmWish(row.id, startsAt)
+  // Send now goes out in this request. A scheduled wish gets a timer for its exact start time.
+  if (status === 'Scheduled' && sendNow) {
+    const { deliverCrmEventById } = await import('./crmReminder.service')
+    const sent = await deliverCrmEventById(row.id)
+    if (!sent) logger.error('CRM wish send-now was not delivered', { crmEventId: row.id })
+    else {
+      const fresh = await prisma.crmEvent.findUnique({ where: { id: row.id } })
+      if (fresh) row = fresh
+    }
+  } else if (status === 'Scheduled') armCrmWish(row.id, startsAt)
 
   if (status === 'Scheduled' && !sendNow) {
     try {
