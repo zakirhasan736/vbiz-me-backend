@@ -23,6 +23,10 @@ const profileScopeQuery = z.object({
   profileId: z.string().min(1).optional(),
 })
 
+const smsQuotaQuery = z.object({
+  ids: z.string().trim().min(1).max(4000),
+})
+
 const listProfilesQuery = z.object({
   scope: z.enum(['created']).optional(),
   q: z.string().trim().max(200).optional(),
@@ -111,6 +115,7 @@ const ProfileZodSchema = {
   dashboardPeriodQuery,
   profileScopeQuery,
   listProfilesQuery,
+  smsQuotaQuery,
   checkSlugQuery,
   patchContactBody,
   createTeamNoticeBody,

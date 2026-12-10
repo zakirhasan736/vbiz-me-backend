@@ -131,7 +131,6 @@ import { findLinkedCorporateParentUserId, getEffectiveEntitlements } from './ent
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import pushService from './push.service'
 import { normalizeSeoSettings } from './seoMetadata.service'
-import smsService from './sms.service'
 import subscriptionService from './subscription.service'
 
 type LifecycleNotifyActor = { id: string; email: string; name?: string | null }
@@ -4141,7 +4140,7 @@ const patchContact = async (
 
   if (!row) throw new AppError(404, 'Contact not found')
 
-  // Owner → visitor reply: email + push (visitor's own cards) + SMS — exact recipient only.
+  // Owner → visitor reply: email + push (visitor's own cards). Notes and replies do not send SMS.
   const replyText = body.lastReply?.trim()
   if (replyText && (row.source === 'note' || row.source === 'contact')) {
     const cardName = row.profile?.name?.trim() || 'a vBiz card'
@@ -4159,9 +4158,6 @@ const patchContact = async (
             ? `<p><a href="${escapeHtml(cardUrl)}" style="display:inline-block;padding:10px 16px;background:#0f766e;color:#fff;text-decoration:none;border-radius:8px;font-weight:700">Open ${escapeHtml(cardName)}</a></p>`
             : ''
         }</div>`,
-        smsTopic: 'Note',
-        cardName,
-        cardUrl,
         pushUrl: cardUrl || undefined,
         pushType: 'contact_updates',
         // Matrix §10.B — requesting guest gets push when subscribed (own devices only).
@@ -4188,11 +4184,6 @@ const patchContact = async (
           })
           .catch((error) => logger.error('Visitor note reply push failed', { contactId, error }))
       }
-    }
-
-    // Owner confirmation stays on this exact card only (push already covered by UI; SMS optional).
-    if (row.profile?.id) {
-      void smsService.notifyProfilePhone(row.profile.id, 'Note', `Your reply was sent to ${row.name || 'the visitor'}.`)
     }
   }
 

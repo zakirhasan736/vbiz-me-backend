@@ -1,3 +1,4 @@
+import { Prisma } from '../../generated/prisma/client'
 import { parseSmsMonthlyLimitFeature, smsMonthlyLimitForPackageSlug } from '../constants/smsEntitlement'
 import { toApiRole } from '../constants/userRole'
 import logger from '../utils/logger'
@@ -112,7 +113,8 @@ export async function evaluateOwnerSmsQuota(profileId: string): Promise<SmsQuota
   }
 
   const limit = await resolveLimit(billingUserId, role)
-  if (!Number.isFinite(limit) || limit <= 0) {
+  const unlimited = limit === Number.POSITIVE_INFINITY
+  if (!unlimited && (!Number.isFinite(limit) || limit <= 0)) {
     return {
       allowed: false,
       reason: 'sms_not_included',
@@ -125,8 +127,8 @@ export async function evaluateOwnerSmsQuota(profileId: string): Promise<SmsQuota
   }
 
   const used = await countSentOwnerSms(billingUserId, start, end)
-  const remaining = Math.max(0, limit - used)
-  if (remaining <= 0) {
+  const remaining = unlimited ? Number.POSITIVE_INFINITY : Math.max(0, limit - used)
+  if (!unlimited && remaining <= 0) {
     logger.info('Owner SMS skipped: monthly limit reached', { profileId, billingUserId, limit, used, monthKey })
     return {
       allowed: false,
@@ -149,8 +151,147 @@ export async function evaluateOwnerSmsQuota(profileId: string): Promise<SmsQuota
   }
 }
 
+function isSerializationConflict(error: unknown) {
+  return (error as { code?: string })?.code === 'P2034'
+}
+
+async function seatProfileIds(billingUserId: string, profileId: string) {
+  const profiles = await prisma.profile.findMany({
+    where: { OR: [{ userId: billingUserId }, { companyUserId: billingUserId }] },
+    select: { id: true },
+    take: 500,
+  })
+  const ids = profiles.map((row) => row.id)
+  if (!ids.includes(profileId)) ids.push(profileId)
+  return ids
+}
+
+/**
+ * Claim one owner SMS credit before Twilio is called.
+ * The row is inserted as `sent` inside a serializable transaction, so two
+ * sends cannot both pass a full monthly cap. A failed Twilio call must
+ * release the row or the credit stays used.
+ */
+export async function reserveOwnerSmsSlot(input: {
+  profileId: string
+  eventKey: string
+  topic: string
+  recipientRef?: string | null
+}): Promise<{ allowed: boolean; reason?: SmsQuotaDecision['reason']; reservationId?: string }> {
+  const { start, end, monthKey } = utcMonthBounds()
+  const { billingUserId, role } = await resolveBillingUserIdForProfile(input.profileId)
+  if (!billingUserId) return { allowed: false, reason: 'no_owner' }
+
+  const limit = await resolveLimit(billingUserId, role)
+  const unlimited = limit === Number.POSITIVE_INFINITY
+  if (!unlimited && (!Number.isFinite(limit) || limit <= 0)) {
+    return { allowed: false, reason: 'sms_not_included' }
+  }
+
+  const profileIds = await seatProfileIds(billingUserId, input.profileId)
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await prisma.$transaction(
+        async (tx) => {
+          if (!unlimited) {
+            const used = await tx.notificationDeliveryAttempt.count({
+              where: {
+                channel: 'sms',
+                status: 'sent',
+                recipientRole: 'card_owner',
+                profileId: { in: profileIds },
+                createdAt: { gte: start, lt: end },
+              },
+            })
+            if (used >= limit) {
+              logger.info('Owner SMS skipped: monthly limit reached', {
+                profileId: input.profileId,
+                billingUserId,
+                limit,
+                used,
+                monthKey,
+              })
+              return { allowed: false as const, reason: 'sms_quota_exceeded' as const }
+            }
+          }
+
+          const row = await tx.notificationDeliveryAttempt.create({
+            data: {
+              eventKey: input.eventKey,
+              channel: 'sms',
+              status: 'sent',
+              profileId: input.profileId,
+              recipientRole: 'card_owner',
+              recipientRef: input.recipientRef || null,
+              meta: { topic: input.topic, reserved: true },
+            },
+          })
+          return { allowed: true as const, reservationId: row.id }
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
+      )
+    } catch (error) {
+      if (isSerializationConflict(error) && attempt < 2) continue
+      throw error
+    }
+  }
+
+  return { allowed: false, reason: 'sms_quota_exceeded' }
+}
+
+/** Return a reserved credit when Twilio does not accept the message. */
+export async function releaseOwnerSmsSlot(reservationId: string, error: string) {
+  await prisma.notificationDeliveryAttempt
+    .update({
+      where: { id: reservationId },
+      data: { status: 'failed', error: error.slice(0, 500) },
+    })
+    .catch((updateError) => logger.error('Owner SMS quota release failed', { reservationId, updateError }))
+}
+
+export type SmsQuotaCardAlert = {
+  profileId: string
+  highlighted: true
+  used: number
+  limit: number
+  remaining: number
+  monthKey: string
+}
+
+/** Cards whose owner seat has used this month's text allowance. Sibling cards share one seat. */
+export async function smsQuotaAlertsForProfiles(profileIds: string[]): Promise<SmsQuotaCardAlert[]> {
+  const unique = [...new Set(profileIds.map((id) => id.trim()).filter(Boolean))].slice(0, 100)
+  const cache = new Map<string, SmsQuotaDecision>()
+  const alerts: SmsQuotaCardAlert[] = []
+
+  for (const profileId of unique) {
+    const { billingUserId } = await resolveBillingUserIdForProfile(profileId)
+    const cacheKey = billingUserId || `none:${profileId}`
+    let decision = cache.get(cacheKey)
+    if (!decision) {
+      decision = await evaluateOwnerSmsQuota(profileId)
+      cache.set(cacheKey, decision)
+    }
+    if (decision.reason !== 'sms_quota_exceeded' || !Number.isFinite(decision.limit) || decision.limit <= 0) continue
+    alerts.push({
+      profileId,
+      highlighted: true,
+      used: decision.used,
+      limit: decision.limit,
+      remaining: 0,
+      monthKey: decision.monthKey,
+    })
+  }
+
+  return alerts
+}
+
 const smsQuotaService = {
   evaluateOwnerSmsQuota,
+  reserveOwnerSmsSlot,
+  releaseOwnerSmsSlot,
+  smsQuotaAlertsForProfiles,
   utcMonthBounds,
 }
 

@@ -17,6 +17,7 @@ import {
 const here = dirname(fileURLToPath(import.meta.url))
 const publicCardService = readFileSync(join(here, '../services/publicCard.service.ts'), 'utf8')
 const exactOwnerNotify = readFileSync(join(here, '../services/exactOwnerNotify.service.ts'), 'utf8')
+const smsService = readFileSync(join(here, '../services/sms.service.ts'), 'utf8')
 const announcementService = readFileSync(join(here, '../services/announcement.service.ts'), 'utf8')
 
 describe('returning saved guest — copy and claim helpers', () => {
@@ -51,20 +52,20 @@ describe('returning saved guest — copy and claim helpers', () => {
 })
 
 describe('returning saved guest — wiring contract', () => {
-  it('dispatches all four owner channels through exactOwnerNotify with SMS', () => {
-    assert.match(publicCardService, /sendSms:\s*true/)
-    assert.match(publicCardService, /smsTopic:\s*'Repeat view'/)
+  it('dispatches owner push, email, and inbox without SMS', () => {
+    assert.doesNotMatch(publicCardService, /sendSms:\s*true/)
+    assert.doesNotMatch(publicCardService, /smsTopic:\s*'Repeat view'/)
     assert.match(publicCardService, /type:\s*'viewer_return'/)
     assert.match(publicCardService, /topic:\s*'card'/)
     assert.match(publicCardService, /eventKey/)
     assert.match(publicCardService, /returningGuestDayKey/)
     assert.match(publicCardService, /wonReturningGuestClaim/)
-    assert.doesNotMatch(publicCardService, /void smsService\.notifyProfilePhone\(profile\.id, 'Repeat view'/)
   })
 
   it('keeps channel failures independent and audits SMS', () => {
     assert.match(exactOwnerNotify, /Continue — push \/ email \/ SMS must still run independently/)
-    assert.match(exactOwnerNotify, /channel: 'sms'/)
+    assert.match(smsService, /channel: 'sms'/)
+    assert.match(smsService, /reserveOwnerSmsSlot/)
     assert.match(exactOwnerNotify, /sendToProfile/)
     assert.match(exactOwnerNotify, /includeSavers: false/)
   })

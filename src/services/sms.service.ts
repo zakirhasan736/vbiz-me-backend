@@ -4,6 +4,7 @@ import logger from '../utils/logger'
 import { prisma } from '../utils/prisma'
 import { excludedCorporateOwnerId, ownerDeviceCardWhere } from '../utils/pushAudience'
 import { buildVbizSms, toE164, type SmsTopic } from '../utils/smsMessage'
+import { recordNotificationDeliveryAttempt } from './notificationDeliveryAudit.service'
 import smsQuotaService from './smsQuota.service'
 
 type SendResult = { sent: boolean; reason?: string }
@@ -110,25 +111,69 @@ async function isCorporateParentPhone(card: {
   return corporateCards.some((row) => phoneDigits(row.phone) === digits)
 }
 
+async function auditSkippedOwnerSms(input: { eventKey: string; profileId: string; topic: SmsTopic; error: string }) {
+  await recordNotificationDeliveryAttempt({
+    eventKey: input.eventKey,
+    channel: 'sms',
+    status: 'skipped',
+    profileId: input.profileId,
+    recipientRole: 'card_owner',
+    error: input.error,
+    meta: { topic: input.topic },
+  })
+}
+
+/**
+ * Owner SMS only. A monthly credit is reserved before Twilio is called.
+ * Guest texts use notifyGuestPhone and do not touch this quota.
+ */
 const notifyProfilePhone = async (
   profileId: string,
   topic: SmsTopic,
   detail: string,
-  options?: { linkUrl?: string | null; skipQuota?: boolean }
+  options?: { linkUrl?: string | null; eventKey?: string | null }
 ): Promise<SendResult> => {
-  if (!options?.skipQuota) {
-    const quota = await smsQuotaService.evaluateOwnerSmsQuota(profileId)
-    if (!quota.allowed) {
-      return { sent: false, reason: quota.reason || 'sms_not_included' }
-    }
-  }
-
+  const eventKey = options?.eventKey?.trim() || `owner_sms:${profileId}:${topic}:${Date.now()}`
   const profile = await prisma.profile.findUnique({
     where: { id: profileId },
     select: phoneSelect,
   })
-  if (!profile?.phone?.trim()) return { sent: false, reason: 'missing_phone' }
-  if (await isCorporateParentPhone(profile)) return { sent: false, reason: 'corporate_parent_phone' }
+  if (!profile?.phone?.trim()) {
+    await auditSkippedOwnerSms({ eventKey, profileId, topic, error: 'missing_phone' })
+    return { sent: false, reason: 'missing_phone' }
+  }
+  if (await isCorporateParentPhone(profile)) {
+    await auditSkippedOwnerSms({ eventKey, profileId, topic, error: 'corporate_parent_phone' })
+    return { sent: false, reason: 'corporate_parent_phone' }
+  }
+
+  const region = regionHint(profile)
+  const phone = toE164(profile.phone, region)
+  if (!phone) {
+    await auditSkippedOwnerSms({ eventKey, profileId, topic, error: 'bad_phone' })
+    return { sent: false, reason: 'bad_phone' }
+  }
+  if (!twilioReady()) {
+    await auditSkippedOwnerSms({ eventKey, profileId, topic, error: 'not_configured' })
+    return { sent: false, reason: 'not_configured' }
+  }
+
+  const reservation = await smsQuotaService.reserveOwnerSmsSlot({
+    profileId,
+    eventKey,
+    topic,
+    recipientRef: phone,
+  })
+  if (!reservation.allowed || !reservation.reservationId) {
+    await auditSkippedOwnerSms({
+      eventKey,
+      profileId,
+      topic,
+      error: reservation.reason || 'sms_not_included',
+    })
+    return { sent: false, reason: reservation.reason || 'sms_not_included' }
+  }
+
   const link = options?.linkUrl?.trim() || cardUrl(profile.slug)
   const body = buildVbizSms({
     topic,
@@ -136,7 +181,19 @@ const notifyProfilePhone = async (
     cardUrl: link,
     detail,
   })
-  return deliverSms(profile.phone, body, regionHint(profile))
+  try {
+    const result = await deliverSms(profile.phone, body, region)
+    if (!result.sent) {
+      await smsQuotaService.releaseOwnerSmsSlot(reservation.reservationId, result.reason || 'sms_not_sent')
+    }
+    return result
+  } catch (error) {
+    await smsQuotaService.releaseOwnerSmsSlot(
+      reservation.reservationId,
+      error instanceof Error ? error.message : 'sms_failed'
+    )
+    return { sent: false, reason: 'sms_failed' }
+  }
 }
 
 /** Owner text when a back-office meeting/schedule is booked — never texts staff admins. */
@@ -155,68 +212,6 @@ const notifyOwnerScheduleAlert = async (input: {
     if (result.sent) sent += 1
   }
   return { sent }
-}
-
-const notifyPhonesForEmails = async (
-  emails: string[],
-  topic: SmsTopic,
-  detail: string,
-  cardName: string,
-  url: string
-) => {
-  const normalized = [...new Set(emails.map((email) => email.trim().toLowerCase()).filter(Boolean))]
-  if (!normalized.length) return
-  const users = await prisma.user.findMany({
-    where: { email: { in: normalized } },
-    select: { id: true },
-  })
-  const userIds = users.map((user) => user.id)
-  // Exact identity: match contact email / direct owner login only — never corporate children.
-  const profiles = await prisma.profile.findMany({
-    where: {
-      phone: { not: null },
-      OR: [{ email: { in: normalized } }, ...(userIds.length ? [{ userId: { in: userIds } }] : [])],
-    },
-    select: phoneSelect,
-  })
-  const seen = new Set<string>()
-  for (const profile of profiles) {
-    const phone = toE164(profile.phone, regionHint(profile))
-    if (!phone || seen.has(phone)) continue
-    seen.add(phone)
-    sendTopicSms({
-      to: phone,
-      topic,
-      cardName: cardName || profile.name?.trim() || 'vBiz card',
-      cardUrl: url || cardUrl(profile.slug),
-      detail,
-    })
-  }
-}
-
-const notifyGlobalCardPhones = async (detail: string, topic: SmsTopic = 'Notice') => {
-  if (!config.TWILIO.GLOBAL_SMS) {
-    logger.info('Global SMS skipped. Set TWILIO_GLOBAL_SMS=true to text every card that has a phone.')
-    return
-  }
-  const profiles = await prisma.profile.findMany({
-    where: { isPublic: true, phone: { not: null } },
-    select: phoneSelect,
-    take: 1000,
-  })
-  const seen = new Set<string>()
-  for (const profile of profiles) {
-    const phone = toE164(profile.phone, regionHint(profile))
-    if (!phone || seen.has(phone)) continue
-    seen.add(phone)
-    sendTopicSms({
-      to: phone,
-      topic,
-      cardName: profile.name?.trim() || 'vBiz card',
-      cardUrl: cardUrl(profile.slug),
-      detail,
-    })
-  }
 }
 
 type ScheduleCard = {
@@ -387,8 +382,6 @@ const smsService = {
   notifyGuestPhone,
   notifyProfilePhone,
   notifyOwnerScheduleAlert,
-  notifyPhonesForEmails,
-  notifyGlobalCardPhones,
   notifyScheduleChanged,
   notifyScheduleCreated,
   notifyScheduleReminder,

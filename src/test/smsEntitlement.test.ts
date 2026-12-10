@@ -14,6 +14,8 @@ import { getTwilio10DlcStatus } from '../utils/twilio10dlc'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const smsService = readFileSync(join(here, '../services/sms.service.ts'), 'utf8')
+const smsQuota = readFileSync(join(here, '../services/smsQuota.service.ts'), 'utf8')
+const profileRoute = readFileSync(join(here, '../router/profile.route.ts'), 'utf8')
 const meetingService = readFileSync(join(here, '../services/meeting.service.ts'), 'utf8')
 const crmReminder = readFileSync(join(here, '../services/crmReminder.service.ts'), 'utf8')
 const publicCard = readFileSync(join(here, '../services/publicCard.service.ts'), 'utf8')
@@ -39,7 +41,14 @@ describe('SMS entitlements by package', () => {
   it('seeds sms_monthly_limit and gates owner SMS through quota', () => {
     assert.match(seedPackages, /sms_monthly_limit/)
     assert.match(seedPackages, /professional: '200'/)
-    assert.match(smsService, /evaluateOwnerSmsQuota/)
+    assert.match(smsService, /reserveOwnerSmsSlot/)
+    assert.match(smsService, /releaseOwnerSmsSlot/)
+    assert.doesNotMatch(smsService, /skipQuota/)
+    assert.match(smsQuota, /TransactionIsolationLevel.Serializable/)
+    assert.match(smsQuota, /status: 'sent'/)
+    assert.match(smsQuota, /smsQuotaAlertsForProfiles/)
+    assert.match(smsQuota, /sms_quota_exceeded/)
+    assert.match(profileRoute, /router\.get\('\/sms-quota'/)
     assert.match(smsService, /notifyOwnerScheduleAlert/)
   })
 })
@@ -55,6 +64,13 @@ describe('Owner text-alert moments', () => {
     assert.match(smsService, /notifyGuestScheduleSms/)
     assert.match(smsService, /Never falls back to the card-owner phone/)
     assert.doesNotMatch(smsService, /notifyScheduleSender/)
+  })
+
+  it('texts the card owner for a new save and a public note, inside the monthly quota', () => {
+    assert.match(publicCard, /notifyProfilePhone\(\s*profile\.id,\s*'Saved contact'/)
+    assert.match(publicCard, /notifyProfilePhone\(profile\.id, 'Note'/)
+    assert.doesNotMatch(publicCard, /topic: 'Saved contact'[\s\S]{0,120}to: phone/)
+    assert.doesNotMatch(publicCard, /We'll text you about this card/)
   })
 
   it('texts owners for wishes with a view link (no MMS)', () => {

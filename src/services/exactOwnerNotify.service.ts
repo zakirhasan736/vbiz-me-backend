@@ -339,28 +339,12 @@ export async function notifyExactCardOwnerInbox(opts: NotifyExactCardOwnerOpts):
         owner.profileId,
         opts.smsTopic || 'Notice',
         opts.smsDetail || opts.body,
-        { linkUrl: opts.smsLinkUrl || opts.href || opts.push?.url }
+        { linkUrl: opts.smsLinkUrl || opts.href || opts.push?.url, eventKey }
       )
       channels.sms = smsResult.sent ? 'sent' : 'skipped'
-      void recordNotificationDeliveryAttempt({
-        eventKey,
-        channel: 'sms',
-        status: smsResult.sent ? 'sent' : 'skipped',
-        profileId: owner.profileId,
-        recipientRole: 'card_owner',
-        error: smsResult.sent ? null : smsResult.reason || 'sms_not_sent',
-        meta: { topic: opts.smsTopic || 'Notice' },
-      })
     } catch (error) {
       channels.sms = 'failed'
-      void recordNotificationDeliveryAttempt({
-        eventKey,
-        channel: 'sms',
-        status: 'failed',
-        profileId: owner.profileId,
-        recipientRole: 'card_owner',
-        error: error instanceof Error ? error.message : 'sms_failed',
-      })
+      logger.error('Exact owner SMS notify failed', { profileId: opts.profileId, error })
     }
   }
 

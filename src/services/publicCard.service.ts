@@ -53,7 +53,6 @@ import {
 import { buildSaveContactFields } from '../utils/saveContactPayload'
 import { collectSaveContactPhotoCandidates, resolveSaveContactPhotoUrls } from '../utils/saveContactPhoto'
 import { resolveProfileSharePreviewImageUrl, SHARE_PREVIEW_IMAGE_SETTING_KEY } from '../utils/sharePreviewImage'
-import { hasFullSaveContactInfo } from '../utils/smsMessage'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import profileService from './profile.service'
 import { getPublicAssistantSupplement } from './profileAssistant.service'
@@ -2533,8 +2532,6 @@ const saveGuestUser = async (
     if (!wasQualified && nowQualified) {
       const displayName = crmLeadDisplayName(updated)
       const cardName = profile.name?.trim() || 'vBiz card'
-      const base = (config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')
-      const cardUrl = profile.slug ? buildFrontendPublicCardUrl(base, profile.slug) : base
       void exactOwnerNotifyService
         .notifyExactCardOwnerInbox({
           profileId: profile.id,
@@ -2565,23 +2562,9 @@ const saveGuestUser = async (
       void smsService.notifyProfilePhone(
         profile.id,
         'Saved contact',
-        `${displayName} shared contact details on your card.`
+        `${displayName} shared contact details on your card.`,
+        { eventKey: `owner_sms:saved_contact:${profile.id}:${updated.id}` }
       )
-      if (
-        hasFullSaveContactInfo({
-          name: displayName,
-          email: updated.email,
-          phone: updated.phone,
-        })
-      ) {
-        smsService.sendTopicSms({
-          to: updated.phone,
-          topic: 'Saved contact',
-          cardName,
-          cardUrl,
-          detail: `You saved ${profile.name?.trim() || 'this card'}. We'll text you about this card.`,
-        })
-      }
     }
 
     return {
@@ -2626,14 +2609,12 @@ const saveGuestUser = async (
 
   liveDashboardHub.emitKpi('save', [profile.userId, profile.companyUserId])
 
-  const base = (config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')
-  const cardUrl = profile.slug ? buildFrontendPublicCardUrl(base, profile.slug) : base
   const cardName = profile.name?.trim() || 'vBiz card'
   const displayName = crmLeadDisplayName({ fullName: guestFields.fullName, email, phone })
   const qualifiedLead = isQualifiedCrmLead({ fullName: displayName, email, phone })
 
-  // Exact card owner only. Qualified leads: push + inbox + email + owner SMS.
-  // Name-only / unqualified: contact-save push + card inbox — never CRM lead email/SMS.
+  // Exact card owner only. Qualified leads: push + inbox + email + owner SMS (monthly quota).
+  // The visitor is not texted. Name-only saves stay push + inbox, with no SMS.
   const ownerArea = qualifiedLead ? buildOwnerBackofficePath('leads') : buildOwnerBackofficePath('contacts')
   void exactOwnerNotifyService
     .notifyExactCardOwnerInbox({
@@ -2673,18 +2654,9 @@ const saveGuestUser = async (
     void smsService.notifyProfilePhone(
       profile.id,
       'Saved contact',
-      `${displayName} shared contact details on your card.`
+      `${displayName} shared contact details on your card.`,
+      { eventKey: `owner_sms:saved_contact:${profile.id}:${row.id}` }
     )
-  }
-
-  if (qualifiedLead && hasFullSaveContactInfo({ name: displayName, email, phone })) {
-    smsService.sendTopicSms({
-      to: phone,
-      topic: 'Saved contact',
-      cardName,
-      cardUrl,
-      detail: `You saved ${profile.name?.trim() || 'this card'}. We'll text you about this card.`,
-    })
   }
 
   return {
@@ -2782,8 +2754,10 @@ const saveNote = async (profileId: string, content: string, options: PublicNoteO
   })
   const notePreview = content.trim().slice(0, 120)
   const authorLabel = authorName || 'A visitor'
-  // Keep SMS + add exact-owner inbox/push (not corporate siblings).
-  void smsService.notifyProfilePhone(profile.id, 'Note', `${authorLabel} left a note on this card.`)
+  // Public note texts the exact card owner only, inside the monthly SMS quota.
+  void smsService.notifyProfilePhone(profile.id, 'Note', `${authorLabel} left a note on this card.`, {
+    eventKey: `owner_sms:note:${note.id}`,
+  })
   void exactOwnerNotifyService
     .notifyExactCardOwnerInbox({
       profileId: profile.id,
@@ -2959,7 +2933,7 @@ type ReturningGuestProfile = {
  * Notify the exact card owner when a recognized saved contact returns.
  * Recognition: GuestUserData guestId OR prior save_guest_user / save_contact_download.
  * Same viewer → one owner alert per Eastern calendar day; next day can notify again.
- * Four channels (push, email, SMS, inbox) are dispatched independently with audit rows.
+ * Push, email, and inbox are dispatched independently with audit rows. Repeat views do not send SMS.
  */
 const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId: string, _firstViewAt: Date) => {
   const dayKey = returningGuestDayKey()
@@ -3057,7 +3031,7 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
 
   const eventKey = returningGuestEventKey(profile.id, guestId, claim.id)
 
-  // Push + email + inbox + SMS via exact owner. Never savers / other cards / admin broadcast.
+  // Push + email + inbox via exact owner. Never savers / other cards / admin broadcast. No SMS.
   void exactOwnerNotifyService
     .notifyExactCardOwnerInbox({
       profileId: profile.id,
@@ -3068,9 +3042,6 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
       eventKey,
       href: buildOwnerBackofficePath('contacts'),
       sendEmail: true,
-      sendSms: true,
-      smsTopic: 'Repeat view',
-      smsDetail: `${guestName} is looking at this card again.`,
       push: {
         title,
         body,

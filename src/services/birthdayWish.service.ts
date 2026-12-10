@@ -427,26 +427,14 @@ const runDailyBirthdayWishes = async (opts?: { timeZone?: string }): Promise<Bir
       })
       continue
     }
-    smsService.sendTopicSms({
-      to: card.phone,
-      countryCode: personRegion(card),
-      topic: 'Birthday',
-      cardName: card.name.trim() || 'your card',
-      cardUrl: cardPublicUrl(card.slug, card.id),
-      detail:
-        count > 1
-          ? `Happy Birthday from vBiz Me LLC! Today is ${wishDateLabel}. This number is on ${count} cards with this birthday.`
-          : `Happy Birthday from vBiz Me LLC! Today is ${wishDateLabel}.`,
-    })
-    await recordNotificationDeliveryAttempt({
-      eventKey: smsEventKey,
-      channel: 'sms',
-      status: 'queued',
-      profileId: card.id,
-      recipientRole: 'card_owner',
-      recipientRef: card.phone,
-      meta: { sender: 'vBiz Me LLC' },
-    })
+    await smsService.notifyProfilePhone(
+      card.id,
+      'Birthday',
+      count > 1
+        ? `Happy Birthday from vBiz Me LLC! Today is ${wishDateLabel}. This number is on ${count} cards with this birthday.`
+        : `Happy Birthday from vBiz Me LLC! Today is ${wishDateLabel}.`,
+      { linkUrl: cardPublicUrl(card.slug, card.id), eventKey: smsEventKey }
+    )
   }
 
   logger.info(

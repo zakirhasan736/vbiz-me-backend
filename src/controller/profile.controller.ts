@@ -1,7 +1,9 @@
+import { isStaffRole } from '../constants/userRole'
 import AppError from '../error/AppError'
 import { assertCorporateBackOffice } from '../services/entitlement.service'
 import profileService from '../services/profile.service'
 import pushService from '../services/push.service'
+import smsQuotaService from '../services/smsQuota.service'
 import { buildOverviewPdf } from '../utils/buildOverviewPdf'
 import catchAsyncError from '../utils/catchAsyncError'
 import liveClicksHub from '../utils/liveClicksHub'
@@ -25,6 +27,32 @@ const list = catchAsyncError(async (req, res) => {
     totalDoc: data.total,
     meta: listMeta(data.skip ?? query.skip, data.limit ?? query.limit, data.total),
   })
+})
+
+const smsQuota = catchAsyncError(async (req, res) => {
+  if (!req.user) throw new AppError(403, 'Unauthorized')
+  const query = ProfileZodSchema.smsQuotaQuery.parse(req.query)
+  const ids = [
+    ...new Set(
+      query.ids
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    ),
+  ].slice(0, 100)
+  if (!ids.length) {
+    sendResponse(res, { success: true, statusCode: 200, message: 'SMS quota', data: [] })
+    return
+  }
+
+  const visible = await prisma.profile.findMany({
+    where: isStaffRole(req.user.role)
+      ? { id: { in: ids } }
+      : { id: { in: ids }, OR: [{ userId: req.user.id }, { companyUserId: req.user.id }] },
+    select: { id: true },
+  })
+  const data = await smsQuotaService.smsQuotaAlertsForProfiles(visible.map((row) => row.id))
+  sendResponse(res, { success: true, statusCode: 200, message: 'SMS quota', data })
 })
 
 const getOne = catchAsyncError(async (req, res) => {
@@ -576,6 +604,7 @@ const ownerPushTest = catchAsyncError(async (req, res) => {
 
 const profileController = {
   list,
+  smsQuota,
   getOne,
   create,
   duplicate,
