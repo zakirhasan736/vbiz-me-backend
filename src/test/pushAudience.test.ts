@@ -2,12 +2,17 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   cardChangeAlsoReachesSavers,
+  corporateBlockedEndpointHashes,
   defaultPushDeliveryAudience,
   directCardOwnerId,
   exactOwnerPushProfileIds,
   excludedCorporateOwnerId,
+  isDeadPushResponse,
   isOperationalPushType,
+  isServerSidePushRejection,
+  matchesDirectOwnerAnnouncement,
   mergeAnnouncementPushProfiles,
+  normalizeVapidSubject,
   ownerDeviceCardWhere,
   resolveStoredAudience,
   skipsPublicProfileGate,
@@ -88,6 +93,15 @@ describe('push audience', () => {
     assert.deepEqual(subscriberKindsForDelivery('owners'), ['owner'])
     assert.deepEqual(subscriberKindsForDelivery('followers'), ['follower'])
     assert.equal(subscriberKindsForDelivery('all'), null)
+  })
+
+  it('gives a specific card announcement only to that card’s direct owner', () => {
+    assert.equal(matchesDirectOwnerAnnouncement({ profileId: 'julie-card', directProfileIds: ['julie-card'] }), true)
+    assert.equal(
+      matchesDirectOwnerAnnouncement({ profileId: 'julie-card', directProfileIds: ['corp-hq', 'other-card'] }),
+      false
+    )
+    assert.equal(matchesDirectOwnerAnnouncement({ profileId: '', directProfileIds: ['julie-card'] }), false)
   })
 
   it('matches inbox notices by userId / owned profile, not shared corporate email', () => {
@@ -180,5 +194,52 @@ describe('push audience', () => {
     })
     assert.equal(excludedCorporateOwnerId({ userId: null, companyUserId: 'AA' }), null)
     assert.equal(ownerDeviceCardWhere({ userId: null, companyUserId: null }), null)
+  })
+})
+
+describe('push delivery: iPhone and shared-phone fixes', () => {
+  const at = (iso: string) => new Date(iso)
+
+  it("keeps a member's own phone when the company account was also signed in on it earlier", () => {
+    const blocked = corporateBlockedEndpointHashes(
+      [{ endpointHash: 'phone', updatedAt: at('2026-12-06T10:00:00Z') }],
+      [{ endpointHash: 'phone', updatedAt: at('2026-11-01T10:00:00Z') }]
+    )
+    assert.equal(blocked.has('phone'), false)
+  })
+
+  it('still drops the corporate parent devices (their registration is newer or only theirs)', () => {
+    const blocked = corporateBlockedEndpointHashes(
+      [
+        { endpointHash: 'stale-corp-row', updatedAt: at('2026-10-01T00:00:00Z') },
+        { endpointHash: 'member-phone', updatedAt: at('2026-12-06T00:00:00Z') },
+      ],
+      [
+        { endpointHash: 'stale-corp-row', updatedAt: at('2026-12-05T00:00:00Z') },
+        { endpointHash: 'corp-laptop', updatedAt: at('2026-12-05T00:00:00Z') },
+      ]
+    )
+    assert.deepEqual([...blocked].sort(), ['corp-laptop', 'stale-corp-row'])
+  })
+
+  it('does not switch devices off when Apple rejects our own signature', () => {
+    assert.equal(isServerSidePushRejection('{"reason":"BadJwtToken"}'), true)
+    assert.equal(isDeadPushResponse(403, '{"reason":"BadJwtToken"}'), false)
+    assert.equal(isDeadPushResponse(403, '{"reason":"ExpiredJwtToken"}'), false)
+    // Real dead devices are still switched off.
+    assert.equal(isDeadPushResponse(410, '{"reason":"Unregistered"}'), true)
+    assert.equal(isDeadPushResponse(404, ''), true)
+    assert.equal(isDeadPushResponse(400, '{"reason":"VapidPkHashMismatch"}'), true)
+    assert.equal(isDeadPushResponse(500, 'server error'), false)
+  })
+
+  it('repairs or replaces a VAPID contact Apple would reject', () => {
+    assert.equal(normalizeVapidSubject('mailto:admin@vbizme.com'), 'mailto:admin@vbizme.com')
+    assert.equal(normalizeVapidSubject('mailto: admin@vbizme.com'), 'mailto:admin@vbizme.com')
+    assert.equal(normalizeVapidSubject('admin@vbizme.com'), 'mailto:admin@vbizme.com')
+    assert.equal(normalizeVapidSubject('https://vbizme.com'), 'https://vbizme.com')
+    assert.equal(normalizeVapidSubject('https://localhost:3000'), 'mailto:admin@vbizme.com')
+    assert.equal(normalizeVapidSubject('vbizme'), 'mailto:admin@vbizme.com')
+    assert.equal(normalizeVapidSubject(undefined), 'mailto:admin@vbizme.com')
   })
 })

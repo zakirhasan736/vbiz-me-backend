@@ -593,6 +593,9 @@ export type LeadEventRow = {
   date: string
   time: string
   startsAt: string
+  timezone: string | null
+  /** When the wish actually went out (null = still waiting). */
+  sentAt: string | null
   status: string
   description: string | null
   recipientName: string | null
@@ -632,6 +635,8 @@ export async function listLeadEvents(actor: CrmActor, leadId: string): Promise<L
     date: row.date,
     time: row.time,
     startsAt: row.startsAt.toISOString(),
+    timezone: row.timezone,
+    sentAt: row.reminderSentAt ? row.reminderSentAt.toISOString() : null,
     status: row.status,
     description: row.description,
     recipientName: row.recipientName,

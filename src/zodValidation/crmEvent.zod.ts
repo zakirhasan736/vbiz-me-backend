@@ -50,6 +50,8 @@ const createCrmEvent = z
     recipientLeadIds: z.array(z.string().min(1)).max(500).optional(),
     /** IANA timezone for local send time (USA default America/New_York). */
     timezone: z.string().trim().min(1).max(80).optional().nullable(),
+    /** Send immediately instead of at date/time (date/time are then set to "now" in the timezone). */
+    sendNow: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     const scope =

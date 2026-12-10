@@ -25,23 +25,47 @@ export function normalizeIanaTimeZone(timeZone?: string | null): string {
   }
 }
 
-/** Parse display time like "10:00 AM" / "14:30" into hours/minutes. */
-export function parseScheduleTimeParts(time: string): { hours: number; minutes: number } {
-  const trimmed = time.trim()
-  const ampm = trimmed.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i)
+const AMPM_TIME = /^(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*([ap])\.?\s*m\.?$/i
+const TWENTY_FOUR_TIME = /^(\d{1,2}):(\d{2})(?::\d{2})?$/
+
+/** Hours/minutes from "10:00 AM", "3 PM", "3pm", "3:30 p.m.", "14:30" or "14:30:00"; null if unreadable. */
+export function readScheduleTime(time: string): { hours: number; minutes: number } | null {
+  const trimmed = (time || '').trim()
+  const ampm = trimmed.match(AMPM_TIME)
   if (ampm) {
     let hours = Number(ampm[1])
-    const minutes = Number(ampm[2])
-    const period = ampm[3].toUpperCase()
-    if (period === 'PM' && hours < 12) hours += 12
-    if (period === 'AM' && hours === 12) hours = 0
+    const minutes = Number(ampm[2] || 0)
+    if (hours < 1 || hours > 12 || minutes > 59) return null
+    const pm = ampm[3].toLowerCase() === 'p'
+    if (pm && hours < 12) hours += 12
+    if (!pm && hours === 12) hours = 0
     return { hours, minutes }
   }
-  const twentyFour = trimmed.match(/^(\d{1,2}):(\d{2})$/)
+  const twentyFour = trimmed.match(TWENTY_FOUR_TIME)
   if (twentyFour) {
-    return { hours: Number(twentyFour[1]), minutes: Number(twentyFour[2]) }
+    const hours = Number(twentyFour[1])
+    const minutes = Number(twentyFour[2])
+    if (hours > 23 || minutes > 59) return null
+    return { hours, minutes }
   }
-  return { hours: 0, minutes: 0 }
+  return null
+}
+
+/** True when {@link readScheduleTime} can read the time (use to reject input instead of guessing midnight). */
+export function isValidScheduleTime(time: string): boolean {
+  return readScheduleTime(time) !== null
+}
+
+/** Parse display time like "10:00 AM" / "14:30" into hours/minutes (unreadable → 00:00, kept for old callers). */
+export function parseScheduleTimeParts(time: string): { hours: number; minutes: number } {
+  return readScheduleTime(time) ?? { hours: 0, minutes: 0 }
+}
+
+/** "h:mm AM" display form used for stored schedule times. */
+export function formatScheduleTime(hours: number, minutes: number): string {
+  const period = hours >= 12 ? 'PM' : 'AM'
+  const h12 = hours % 12 === 0 ? 12 : hours % 12
+  return `${h12}:${String(minutes).padStart(2, '0')} ${period}`
 }
 
 function zonedParts(ms: number, timeZone: string) {
@@ -90,6 +114,15 @@ export function zonedLocalDateTimeToUtc(dateYmd: string, time: string, timeZone?
     utcMs += delta
   }
   return new Date(utcMs)
+}
+
+/** The current wall-clock date ("YYYY-MM-DD") and time ("h:mm AM") in an IANA zone. */
+export function zonedNowDateTime(timeZone?: string | null, at: Date = new Date()): { date: string; time: string } {
+  const p = zonedParts(at.getTime(), normalizeIanaTimeZone(timeZone))
+  return {
+    date: `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`,
+    time: formatScheduleTime(p.hour, p.minute),
+  }
 }
 
 /** @deprecated Prefer {@link zonedLocalDateTimeToUtc} with an explicit IANA zone. */

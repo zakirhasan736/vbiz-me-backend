@@ -62,6 +62,8 @@ const createTeamNoticeBody = z.object({
   deliver: z.boolean().optional().default(false),
   /** Owner backoffice + in-app only — no public banner and no saver push/email. */
   onlyBackoffice: z.boolean().optional().default(false),
+  mediaUrl: z.string().trim().max(2000).optional(),
+  mediaKind: z.enum(['audio', 'video', 'gif']).optional(),
 })
 
 /** Staff may assign ownership on create; other create fields pass through unchanged. */

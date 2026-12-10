@@ -1,7 +1,5 @@
 import type { Prisma } from '../../generated/prisma/client'
-import { isStaffRole } from '../constants/userRole'
 import AppError from '../error/AppError'
-import { assertAdminCanContactProfile } from '../utils/adminOutreachAccess'
 import { writeAuditLog } from '../utils/auditLog'
 import { guestSaveCrmContactableWhere } from '../utils/crmLeadOrigin'
 import {
@@ -14,7 +12,12 @@ import logger from '../utils/logger'
 import { prisma } from '../utils/prisma'
 import { collectProfileNotificationEmails } from '../utils/profileNotificationEmails'
 import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
-import { DEFAULT_CAMPAIGN_TIMEZONE, normalizeIanaTimeZone } from '../utils/scheduleTimezone'
+import {
+  DEFAULT_CAMPAIGN_TIMEZONE,
+  isValidScheduleTime,
+  normalizeIanaTimeZone,
+  zonedNowDateTime,
+} from '../utils/scheduleTimezone'
 import type {
   CreateCrmEventInput,
   CrmEventAttachmentInput,
@@ -24,6 +27,7 @@ import type {
   UpdateCrmEventInput,
 } from '../zodValidation/crmEvent.zod'
 import calendarIntegrationService from './calendarIntegration.service'
+import { armCrmWish, cancelCrmWishTimer } from './crmWishScheduler'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import { computeStartsAt } from './meeting.service'
 import smsService from './sms.service'
@@ -51,6 +55,7 @@ type CrmEventRow = {
   meetLink: string | null
   createdAt: Date
   updatedAt: Date
+  reminderSentAt?: Date | null
 }
 
 export type CrmEventAttachment = {
@@ -216,7 +221,7 @@ async function resolveWishLeadIds(
 }
 
 async function assertCanCreateEvent(
-  actor: CrmActor,
+  _actor: CrmActor,
   access: CrmAccessContext,
   normalized: Awaited<ReturnType<typeof normalizeCreateInput>>
 ) {
@@ -230,11 +235,9 @@ async function assertCanCreateEvent(
     }
   }
 
-  if (isStaffRole(actor.role)) {
-    for (const profileId of targetProfileIds) {
-      await assertAdminCanContactProfile(actor.id, profileId)
-    }
-  }
+  // No admin-outreach card-owner rule here: a wish goes to the card's LEADS (the people in the
+  // CRM list), not to the card owner. Staff already see every lead in their CRM, and blocking
+  // portfolio / team-member cards returned 403 for admins sending from the admin CRM.
 }
 
 function serializeCrmEvent(row: CrmEventRow) {
@@ -246,6 +249,8 @@ function serializeCrmEvent(row: CrmEventRow) {
     time: row.time,
     startsAt: row.startsAt.toISOString(),
     timezone: row.timezone || DEFAULT_CAMPAIGN_TIMEZONE,
+    /** When the wish actually went out (null = still waiting). */
+    sentAt: row.reminderSentAt ? row.reminderSentAt.toISOString() : null,
     status: row.status as CrmEventStatus,
     description: row.description,
     scope: row.scope as CrmEventScope,
@@ -505,7 +510,14 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
 
   const status = input.status ?? 'Scheduled'
   const timezone = normalizeIanaTimeZone(input.timezone || DEFAULT_CAMPAIGN_TIMEZONE)
-  const startsAt = computeStartsAt(input.date, input.time, timezone)
+  // "Send now": stamp the current local date/time so the wish shows when it went out.
+  const sendNow = input.sendNow === true && status === 'Scheduled'
+  const when = sendNow ? zonedNowDateTime(timezone) : { date: input.date, time: input.time }
+  if (!sendNow && !isValidScheduleTime(when.time)) {
+    // Unreadable times used to fall back to midnight and send at the wrong moment.
+    throw new AppError(400, 'Enter a valid send time, for example 10:00 AM or 14:30')
+  }
+  const startsAt = sendNow ? new Date() : computeStartsAt(when.date, when.time, timezone)
   const attachments = normalizeAttachments(input.attachments)
   let primaryProfileId = normalized.profileId
   const recipientLeadIds = await resolveWishLeadIds(access, normalized, input)
@@ -547,8 +559,8 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
     data: {
       host: input.host,
       type: input.type,
-      date: input.date,
-      time: input.time,
+      date: when.date,
+      time: when.time,
       startsAt,
       timezone,
       status,
@@ -565,7 +577,10 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
     },
   })
 
-  if (status === 'Scheduled') {
+  // Arm the exact-time send right away (a "send now" wish goes out immediately).
+  if (status === 'Scheduled') armCrmWish(row.id, startsAt)
+
+  if (status === 'Scheduled' && !sendNow) {
     try {
       const calendar = await calendarIntegrationService.createMeetingEvent({
         summary: calendarSummary(input.type, input.host),
@@ -602,7 +617,9 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
 
   await writeAuditLog({
     action: 'CRM Event Created',
-    details: `${input.type} with ${input.host} on ${input.date} at ${input.time}`,
+    details: sendNow
+      ? `${input.type} with ${input.host} sent now`
+      : `${input.type} with ${input.host} on ${when.date} at ${when.time}`,
     type: 'schedule',
     actor: actorLabel,
     actorId: actor.id,
@@ -612,6 +629,7 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
       eventType: input.type,
       eventScope: normalized.scope,
       status,
+      sendNow: sendNow ? '1' : '0',
       attachmentCount: String(attachments.length),
       calendarEventId: row.googleEventId || '',
     },
@@ -632,7 +650,9 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
     ? `${actorLabel} scheduled “${row.type}” for ${leadCountLabel} on ${row.date} at ${row.time} (${timezone}). Auto-send runs at that time. Preview: ${messagePreview}`
     : `${actorLabel} scheduled “${row.type}” for ${leadCountLabel} on ${row.date} at ${row.time} (${timezone}). Auto-send runs at that time.`
 
-  for (const profileId of targetProfileIds) {
+  // A "send now" wish needs no "scheduled" notices: the owner gets the delivered confirmation
+  // and the leads get the wish itself within seconds.
+  for (const profileId of sendNow ? [] : targetProfileIds) {
     // Owner scheduled it themselves → in-app + email confirm only. Someone else (corporate
     // parent, staff admin, group organiser) scheduled on this card → also push the owner.
     const byOwner = await exactOwnerNotifyService.actedByDirectOwner(profileId, actor.id)
@@ -673,7 +693,7 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
 
   // Do not email/push guests on create. Delivery (email) runs at startsAt in crmReminder.
   // Optional SMS schedule notice may still text the lead phone (not a public saver Web Push).
-  if (status === 'Scheduled') {
+  if (status === 'Scheduled' && !sendNow) {
     void smsService.notifyScheduleCreated({
       guestUserDataId,
       profileId: row.profileId,
@@ -693,16 +713,18 @@ const update = async (actor: CrmActor, access: CrmAccessContext, id: string, inp
   if (!existing) throw new AppError(404, 'Event not found')
   await assertCanManageEvent(access, existing)
 
-  if (input.profileId) {
-    assertRequestedProfileInScope(access, input.profileId)
-    if (isStaffRole(actor.role)) {
-      await assertAdminCanContactProfile(actor.id, input.profileId)
-    }
-  }
+  // Same as create: wishes go to leads, so only the CRM scope applies (no card-owner outreach rule).
+  if (input.profileId) assertRequestedProfileInScope(access, input.profileId)
 
   const nextDate = input.date ?? existing.date
   const nextTime = input.time ?? existing.time
   const dateOrTimeChanged = Boolean(input.date || input.time)
+  if (input.time !== undefined && !isValidScheduleTime(input.time)) {
+    throw new AppError(400, 'Enter a valid send time, for example 10:00 AM or 14:30')
+  }
+  const nextStartsAt = dateOrTimeChanged
+    ? computeStartsAt(nextDate, nextTime, existing.timezone || DEFAULT_CAMPAIGN_TIMEZONE)
+    : existing.startsAt
   const nextAttachments =
     input.attachments !== undefined ? normalizeAttachments(input.attachments) : parseAttachments(existing.attachments)
 
@@ -715,8 +737,10 @@ const update = async (actor: CrmActor, access: CrmAccessContext, id: string, inp
       ...(input.time !== undefined ? { time: input.time } : {}),
       ...(dateOrTimeChanged
         ? {
-            startsAt: computeStartsAt(nextDate, nextTime, existing.timezone || DEFAULT_CAMPAIGN_TIMEZONE),
+            startsAt: nextStartsAt,
             timezone: existing.timezone || DEFAULT_CAMPAIGN_TIMEZONE,
+            // Moved to a future time: send again at the new time, even if it went out before.
+            ...(nextStartsAt.getTime() > Date.now() ? { reminderSentAt: null } : {}),
           }
         : {}),
       ...(input.status !== undefined ? { status: input.status } : {}),
@@ -804,6 +828,10 @@ const update = async (actor: CrmActor, access: CrmAccessContext, id: string, inp
     meta: { crmEventId: row.id, previousStatus: existing.status, status: input.status || existing.status },
   })
 
+  // Keep the exact-time send in step with the new time or status.
+  if (row.status === 'Scheduled' && !row.reminderSentAt) armCrmWish(row.id, row.startsAt)
+  else cancelCrmWishTimer(row.id)
+
   if (existing.status === 'Scheduled') {
     if (input.status === 'Cancelled') {
       await notifyCrmEventChange({ actor, actorUser, actorLabel, row, kind: 'cancelled' })
@@ -829,6 +857,7 @@ const remove = async (actor: CrmActor, access: CrmAccessContext, id: string) => 
   }
 
   await prisma.crmEvent.delete({ where: { id } })
+  cancelCrmWishTimer(id)
 
   const actorUser = await prisma.user.findUnique({
     where: { id: actor.id },

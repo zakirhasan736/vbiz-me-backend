@@ -2055,6 +2055,8 @@ model TeamNotice {
   audience        String   @default("all")
   targetProfileId String?
   recipientCount  Int?
+  mediaUrl        String?
+  mediaKind       String?
   status          String   @default("active")
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt

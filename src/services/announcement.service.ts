@@ -6,7 +6,12 @@ import { writeAuditLog } from '../utils/auditLog'
 import authUtils from '../utils/auth.utils'
 import { prisma } from '../utils/prisma'
 import type { PublicViewerIdentity } from '../utils/publicVisitor'
-import { exactOwnerPushProfileIds, userMatchesSpecificAnnouncement } from '../utils/pushAudience'
+import {
+  directCardOwnerId,
+  exactOwnerPushProfileIds,
+  matchesDirectOwnerAnnouncement,
+  userMatchesSpecificAnnouncement,
+} from '../utils/pushAudience'
 import type {
   AnnouncementKind,
   AnnouncementStatus,
@@ -130,15 +135,30 @@ function profileIdFromMeta(
   return typeof profileId === 'string' && profileId.trim() ? profileId.trim() : undefined
 }
 
+function isChannelInbox(meta: CreateAnnouncementInput['meta'] | Prisma.JsonValue | null | undefined): boolean {
+  return metaRecord(meta)?.channel === 'inbox'
+}
+
+function isBackofficeOnly(meta: CreateAnnouncementInput['meta'] | Prisma.JsonValue | null | undefined): boolean {
+  const flag = metaRecord(meta)?.onlyBackoffice
+  return flag === '1' || flag === true || flag === 1
+}
+
 function isInboxOnly(meta: CreateAnnouncementInput['meta'] | Prisma.JsonValue | null | undefined): boolean {
-  const m = metaRecord(meta)
-  if (!m) return false
-  // Personal / backoffice inbox — never treat as a public-card blast.
-  return m.channel === 'inbox' || m.onlyBackoffice === '1' || m.onlyBackoffice === true || m.onlyBackoffice === 1
+  // Personal inbox rows are not banners. "Only backoffice" is still a banner, just not public.
+  return isChannelInbox(meta)
+}
+
+/** Admin publish aimed at one card: public card + backoffice, or backoffice only. */
+function isAdminCardAnnouncement(row: { targetType: string; meta: Prisma.JsonValue | null }): boolean {
+  if (row.targetType !== 'specific' || isChannelInbox(row.meta)) return false
+  if (!profileIdFromMeta(row.meta)) return false
+  return isShowPublic(row.meta) || isBackofficeOnly(row.meta)
 }
 
 function isShowPublic(meta: CreateAnnouncementInput['meta'] | Prisma.JsonValue | null | undefined): boolean {
-  return metaRecord(meta)?.showPublic === '1'
+  const flag = metaRecord(meta)?.showPublic
+  return flag === '1' || flag === true || flag === 1
 }
 
 function wantsSendPush(meta: CreateAnnouncementInput['meta'] | Prisma.JsonValue | null | undefined): boolean {
@@ -640,26 +660,35 @@ const getActiveForUser = async (user: { id: string; email: string; role?: string
   const email = user.email.trim().toLowerCase()
   const userId = user.id.trim()
 
-  const [candidates, ownedProfiles] = await Promise.all([
+  const liveWindow = {
+    status: 'active' as const,
+    AND: [
+      { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
+      { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
+    ],
+  }
+  const [candidates, globalCandidates, ownedProfiles] = await Promise.all([
     prisma.announcement.findMany({
-      where: {
-        status: 'active',
-        AND: [
-          { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
-          { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
-        ],
-      },
+      where: liveWindow,
       orderBy: { createdAt: 'desc' },
       take: 40,
+    }),
+    prisma.announcement.findMany({
+      where: { ...liveWindow, targetType: 'all' },
+      orderBy: { createdAt: 'desc' },
+      take: 5,
     }),
     prisma.profile.findMany({
       // Direct-owned cards + corporate-linked member cards (companyUserId = this login).
       where: { OR: [{ userId }, { companyUserId: userId }] },
-      select: { id: true },
+      select: { id: true, userId: true, companyUserId: true },
     }),
   ])
 
   const ownedProfileIds = ownedProfiles.map((profile) => profile.id)
+  const directProfileIds = ownedProfiles
+    .filter((profile) => directCardOwnerId(profile) === userId)
+    .map((profile) => profile.id)
 
   const matchesIdentity = (row: AnnouncementRow) => {
     if (row.targetType !== 'specific') return false
@@ -676,51 +705,105 @@ const getActiveForUser = async (user: { id: string; email: string; role?: string
     })
   }
 
-  const inbox = candidates.filter(matchesIdentity).map(serializeAnnouncement)
+  const inbox = candidates
+    .filter((row) => matchesIdentity(row) && !isAdminCardAnnouncement(row))
+    .map(serializeAnnouncement)
 
-  // Global banner is for every signed-in owner/admin. Specific banners stay identity-scoped.
-  const bannerRow =
-    candidates.find((row) => !isInboxOnly(row.meta) && matchesIdentity(row)) ??
-    candidates.find((row) => row.targetType === 'all' && !isInboxOnly(row.meta))
+  // Global banner is for every signed-in user, including a back-office-only one.
+  // A specific card announcement never replaces it.
+  const bannerRow = globalCandidates.find((row) => !isChannelInbox(row.meta))
+  const cardRows = directProfileIds.length
+    ? await prisma.announcement.findMany({
+        where: {
+          ...liveWindow,
+          targetType: 'specific',
+          OR: directProfileIds.map((profileId) => ({
+            meta: { path: ['profileId'], equals: profileId },
+          })),
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      })
+    : []
+  const cardBanners = cardRows
+    .filter((row) =>
+      matchesDirectOwnerAnnouncement({
+        profileId: profileIdFromMeta(row.meta),
+        directProfileIds,
+      })
+    )
+    .filter((row) => isAdminCardAnnouncement(row) || (!isChannelInbox(row.meta) && isShowPublic(row.meta)))
+    .map(serializeAnnouncement)
 
   return {
     banner: bannerRow ? serializeAnnouncement(bannerRow) : null,
     inbox,
+    cardBanners,
   }
 }
 
 const getActiveForPublicCard = async (profileId: string, viewer?: PublicViewerIdentity) => {
   const id = profileId.trim()
-  if (!id) return null
+  if (!id) return { global: null, specific: null }
 
   const profile = await prisma.profile.findUnique({
     where: { id },
     select: { id: true },
   })
-  if (!profile) return null
 
   const now = new Date()
+  const liveWindow = {
+    status: 'active' as const,
+    AND: [
+      { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
+      { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
+    ],
+  }
+  const isPublicBanner = (row: AnnouncementRow) =>
+    isShowPublic(row.meta) && !isBackofficeOnly(row.meta) && !isChannelInbox(row.meta)
 
-  const candidates = await prisma.announcement.findMany({
-    where: {
-      status: 'active',
-      AND: [
-        { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
-        { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
-      ],
-    },
-    orderBy: { createdAt: 'desc' },
-    take: 40,
-  })
+  const [globalCandidates, targetedSpecific] = await Promise.all([
+    prisma.announcement.findMany({
+      where: { ...liveWindow, targetType: 'all' },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    }),
+    profile
+      ? prisma.announcement.findMany({
+          where: {
+            ...liveWindow,
+            targetType: 'specific',
+            meta: { path: ['profileId'], equals: id },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+        })
+      : Promise.resolve([]),
+  ])
 
-  const publicRows = candidates.filter(
-    (row) => row.targetType === 'all' && isShowPublic(row.meta) && !isInboxOnly(row.meta)
-  )
+  let specificCandidates = targetedSpecific
+  if (profile && !specificCandidates.some((row) => isPublicBanner(row) && profileIdFromMeta(row.meta) === id)) {
+    const recentSpecific = await prisma.announcement.findMany({
+      where: { ...liveWindow, targetType: 'specific' },
+      orderBy: { createdAt: 'desc' },
+      take: 40,
+    })
+    specificCandidates = recentSpecific.filter((row) => profileIdFromMeta(row.meta) === id)
+  }
 
-  const bannerRow = publicRows[0]
-  if (!bannerRow) return null
-  if (await isAnnouncementSuppressed('global', bannerRow.id, id, viewer)) return null
-  return serializeAnnouncement(bannerRow)
+  const globalRow = globalCandidates.find((row) => isPublicBanner(row))
+  const specificRow = specificCandidates.find((row) => isPublicBanner(row) && profileIdFromMeta(row.meta) === id)
+
+  const globalBanner =
+    globalRow && !(await isAnnouncementSuppressed('global', globalRow.id, id, viewer))
+      ? serializeAnnouncement(globalRow)
+      : null
+  const specificBanner =
+    specificRow && !(await isAnnouncementSuppressed('global', specificRow.id, id, viewer))
+      ? serializeAnnouncement(specificRow)
+      : null
+
+  return { global: globalBanner, specific: specificBanner }
 }
 
 const dismissPublicAnnouncement = async (opts: {

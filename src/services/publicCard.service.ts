@@ -95,7 +95,43 @@ type BackgroundAudioBlock = {
   url?: string
   doc_name?: string
   youtube?: { link?: string; video_id?: string; embed_url?: string }
+  start_time?: number
+  end_time?: number
   repeat?: boolean
+}
+
+function mediaClipFromDisplaySettings(
+  settings: Record<string, string>,
+  fieldLabel: string
+): { start_time?: number; end_time?: number } {
+  const raw = settings.display_settings_json
+  if (!raw?.trim()) return {}
+  try {
+    const parsed = JSON.parse(raw) as {
+      fields?: Record<string, { clipStart?: unknown; clipEnd?: unknown }>
+    }
+    const field = parsed.fields?.[fieldLabel]
+    const start = typeof field?.clipStart === 'number' && field.clipStart > 0 ? field.clipStart : 0
+    const end = typeof field?.clipEnd === 'number' && field.clipEnd > start ? field.clipEnd : 0
+    return {
+      ...(start > 0 ? { start_time: start } : {}),
+      ...(end > 0 ? { end_time: end } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
+function clipFromMetas(metas: unknown): { clip_start: number | null; clip_end: number | null } {
+  const record = metas && typeof metas === 'object' && !Array.isArray(metas) ? (metas as Record<string, unknown>) : {}
+  const start = Number(record.clipStart)
+  const end = Number(record.clipEnd)
+  const clipStart = Number.isFinite(start) && start > 0 ? start : 0
+  const clipEnd = Number.isFinite(end) && end > clipStart ? end : 0
+  return {
+    clip_start: clipStart > 0 ? clipStart : null,
+    clip_end: clipEnd > 0 ? clipEnd : null,
+  }
 }
 
 function telHref(phone?: string | null): string | undefined {
@@ -532,12 +568,15 @@ function resolveBackgroundAudio(
   const youtubeEnabled = isSettingEnabled(settings, 'background_music_link_checkbox')
   const repeat = settings.repeat_bg_music_checkbox !== '0' && settings.repeat_bg_music_checkbox !== 'false'
 
+  const clip = mediaClipFromDisplaySettings(settings, 'YouTube Background Music Link')
+
   const fileSettingUrl = settings.background_music_file_url?.trim()
   if (fileSettingUrl && isDurableMediaUrl(fileSettingUrl) && !isYoutubeUrl(fileSettingUrl) && fileEnabled) {
     return {
       enabled: true,
       url: fileSettingUrl,
       repeat,
+      ...clip,
     }
   }
 
@@ -553,6 +592,7 @@ function resolveBackgroundAudio(
         embed_url: `https://www.youtube.com/embed/${videoId}`,
       },
       repeat,
+      ...clip,
     }
   }
 
@@ -561,6 +601,7 @@ function resolveBackgroundAudio(
       enabled: true,
       url: musicUrl,
       repeat,
+      ...clip,
     }
   }
 
@@ -572,6 +613,7 @@ function resolveBackgroundAudio(
       url: attachmentUrl,
       doc_name: audioAtt?.docName || undefined,
       repeat,
+      ...clip,
     }
   }
 
@@ -1305,6 +1347,7 @@ const getDynamicSection = async (
         featuredImage: string | null
         status: string
         createdAt: Date
+        metas?: unknown
       }
       let rows: ExplainerRow[] = await prisma.videoExplainer.findMany({
         where: { profileId, deletedAt: null, status: '1' },
@@ -1334,6 +1377,7 @@ const getDynamicSection = async (
         const urlFromField = abs(p.url, null, 7, 'Featured Image')
         const { videoUrl, external } = splitExplainerMedia(featuredFromField, urlFromField || p.url)
         const asset = mediaAsset(p.id, p.title, videoUrl || null)
+        const clip = clipFromMetas(p.metas)
         return {
           id: p.id,
           title: p.title,
@@ -1345,6 +1389,7 @@ const getDynamicSection = async (
           created_at: p.createdAt,
           video_url: videoUrl,
           external_url: external,
+          ...clip,
         }
       })
       const first = items[0]
@@ -1356,6 +1401,8 @@ const getDynamicSection = async (
         profile: { id: profileId },
         video: videoUrl ? { doc_name: first.title || 'Explainer', url: videoUrl } : { doc_name: '', url: '' },
         external_url: { url: external, has_external_url: Boolean(external) },
+        clip_start: first.clip_start,
+        clip_end: first.clip_end,
         items,
       }
     } catch (error) {

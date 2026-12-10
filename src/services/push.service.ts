@@ -11,8 +11,12 @@ import { prisma } from '../utils/prisma'
 import { retryOnUniqueConflict } from '../utils/prismaErrors'
 import {
   cardChangeAlsoReachesSavers,
+  corporateBlockedEndpointHashes,
   defaultPushDeliveryAudience,
   excludedCorporateOwnerId,
+  isDeadPushResponse,
+  isServerSidePushRejection,
+  normalizeVapidSubject,
   ownerDeviceCardWhere,
   resolveStoredAudience,
   skipsPublicProfileGate,
@@ -92,7 +96,14 @@ const ensureVapid = () => {
   if (!publicKey || !privateKey) {
     throw new AppError(500, 'VAPID keys are not configured on the server.')
   }
-  webpush.setVapidDetails(config.VAPID.SUBJECT, publicKey, privateKey)
+  const subject = normalizeVapidSubject(config.VAPID.SUBJECT)
+  if (subject !== (config.VAPID.SUBJECT || '').trim()) {
+    logger.warn('VAPID_SUBJECT is not a valid mailto:/https contact; Apple rejects pushes signed with it', {
+      configured: config.VAPID.SUBJECT,
+      using: subject,
+    })
+  }
+  webpush.setVapidDetails(subject, publicKey, privateKey)
   vapidConfigured = true
   logger.info(`Web push VAPID ready (public key suffix …${publicKey.slice(-8)})`)
 }
@@ -392,6 +403,40 @@ const subscribe = async (input: {
   }
 }
 
+const PUBLIC_CARD_PREF_FIELDS = [
+  'serviceUpdates',
+  'portfolioUpdates',
+  'contactUpdates',
+  'offers',
+  'businessHours',
+  'news',
+  'eventUpdates',
+  'announcementUpdates',
+  'themeUpdates',
+] as const
+
+const publicCardUpdatesOff = {
+  serviceUpdates: false,
+  portfolioUpdates: false,
+  contactUpdates: false,
+  offers: false,
+  businessHours: false,
+  news: false,
+  eventUpdates: false,
+  announcementUpdates: false,
+  themeUpdates: false,
+}
+
+/** Public follow is on when this device still wants card updates. Owner operational alerts are separate. */
+const wantsPublicCardUpdates = (sub: { audience: string | null; preferences: PushNotificationPreference | null }) => {
+  if (normalizeSubscriberKind(sub.audience) === 'owner') {
+    const prefs = sub.preferences
+    if (!prefs) return true
+    return PUBLIC_CARD_PREF_FIELDS.some((field) => prefs[field])
+  }
+  return true
+}
+
 const subscriptionStatus = async (slug: string, endpoint?: string) => {
   const profile = await prisma.profile.findFirst({ where: { slug, isPublic: true } })
   if (!profile) throw new AppError(404, 'Profile not found')
@@ -403,9 +448,10 @@ const subscriptionStatus = async (slug: string, endpoint?: string) => {
     include: { preferences: true },
   })
 
+  const following = Boolean(sub && wantsPublicCardUpdates(sub))
   return {
-    subscribed: Boolean(sub),
-    preferences: sub ? preferencesToSnake(sub.preferences) : null,
+    subscribed: following,
+    preferences: following && sub ? preferencesToSnake(sub.preferences) : null,
   }
 }
 
@@ -452,16 +498,35 @@ const unsubscribe = async (input: { profile_slug?: string; profile_id?: string; 
   }
 
   const profile = await resolvePublicProfile(input)
-  const endpointHash = hashEndpoint(input.endpoint)
-  // Public "stop updates" only turns off FOLLOWER rows. If this endpoint is the card's
-  // owner device (owner unfollowing their own card), owner alerts must keep working —
-  // those are turned off from the backoffice, not from the public card.
-  const result = await prisma.pushSubscription.updateMany({
-    where: { profileId: profile.id, endpointHash, audience: { not: 'owner' } },
-    data: { isActive: false },
+  const endpointHash = hashEndpoint(input.endpoint.trim())
+  const rows = await prisma.pushSubscription.findMany({
+    where: { profileId: profile.id, endpointHash },
+    select: { id: true, audience: true },
   })
 
-  return { unsubscribed: true, count: result.count }
+  // Visitors who Allowed notifications are follower rows: turn the row off so this
+  // card cannot push to the device again. An owner device on the same browser keeps
+  // operational alerts (contact saved, repeat view, 1-on-1), but card updates and
+  // announcements are switched off.
+  const followerIds = rows.filter((row) => normalizeSubscriberKind(row.audience) !== 'owner').map((row) => row.id)
+  const ownerIds = rows.filter((row) => normalizeSubscriberKind(row.audience) === 'owner').map((row) => row.id)
+
+  if (followerIds.length) {
+    await prisma.pushSubscription.updateMany({
+      where: { id: { in: followerIds } },
+      data: { isActive: false },
+    })
+  }
+
+  for (const pushSubscriptionId of ownerIds) {
+    await prisma.pushNotificationPreference.upsert({
+      where: { pushSubscriptionId },
+      create: { pushSubscriptionId, ...publicCardUpdatesOff },
+      update: publicCardUpdatesOff,
+    })
+  }
+
+  return { unsubscribed: true, count: followerIds.length + ownerIds.length }
 }
 
 /** Same push endpoint under any profile — key mismatch / gone is device-wide. */
@@ -475,15 +540,6 @@ const deactivateEndpointEverywhere = async (endpoint: string, reason: string) =>
     logger.info(`Deactivated ${result.count} push subscription(s) for endpoint (${reason})`)
   }
   return result.count
-}
-
-const isDeadPushStatus = (statusCode: number | undefined, body: string) => {
-  if (statusCode === 404 || statusCode === 410 || statusCode === 403) return true
-  if (statusCode === 400 && /VapidPkHashMismatch|BadJwtToken|Invalid|Expired|Unauthorized/i.test(body)) {
-    return true
-  }
-  if (statusCode === 401 && /Vapid|Unauthorized|Jwt/i.test(body)) return true
-  return false
 }
 
 const sendOne = async (sub: { id: string; endpoint: string; p256dh: string; auth: string }, payload: PushPayload) => {
@@ -513,7 +569,16 @@ const sendOne = async (sub: { id: string; endpoint: string; p256dh: string; auth
     // Apple returns 400 VapidPkHashMismatch when the subscription was created with a
     // different VAPID public key than the server is signing with — treat as dead.
     const vapidMismatch = Boolean(statusCode === 400 && /VapidPkHashMismatch/i.test(body))
-    if (isDeadPushStatus(statusCode, body)) {
+    if (isServerSidePushRejection(body)) {
+      // Our signature was refused (VAPID subject, keys or server clock). The device is fine:
+      // keep it, and fix the server — before, this switched off every iPhone at once.
+      logger.error('Web push rejected for a server-side reason; device kept active', {
+        statusCode,
+        body: body.slice(0, 300),
+      })
+      return false
+    }
+    if (isDeadPushResponse(statusCode, body)) {
       const reason = vapidMismatch ? 'VAPID key mismatch' : `HTTP ${statusCode ?? 'unknown'}`
       await deactivateEndpointEverywhere(sub.endpoint, reason)
       return false
@@ -725,9 +790,13 @@ const sendToProfile = async (
       if (corporateCards.length) {
         const corporateDevices = await prisma.pushSubscription.findMany({
           where: { profileId: { in: corporateCards.map((row) => row.id) }, isActive: true, audience: 'owner' },
-          select: { endpointHash: true },
+          select: { endpointHash: true, updatedAt: true },
         })
-        const blocked = new Set(corporateDevices.map((row) => row.endpointHash))
+        // Keep the member's own phone even if the company account was once signed in on it.
+        const blocked = corporateBlockedEndpointHashes(
+          subscriptions.filter((row) => row.audience === 'owner'),
+          corporateDevices
+        )
         if (blocked.size) {
           for (let index = subscriptions.length - 1; index >= 0; index -= 1) {
             const sub = subscriptions[index]
@@ -795,10 +864,18 @@ const sendToVisitorDevice = async (input: {
 }) => {
   const endpointHash = input.endpointHash?.trim()
   if (!endpointHash || !config.VAPID.PUBLIC_KEY || !config.VAPID.PRIVATE_KEY) return { sent: 0 }
-  const sub = await prisma.pushSubscription.findFirst({
-    where: { endpointHash, isActive: true },
-    orderBy: { lastUsedAt: 'desc' },
+  const onThisCard = await prisma.pushSubscription.findFirst({
+    where: { endpointHash, profileId: input.profileId },
+    include: { preferences: true },
   })
+  // Unfollow on this card must not fall through to a subscription saved on another card.
+  if (onThisCard && (!onThisCard.isActive || !wantsPublicCardUpdates(onThisCard))) return { sent: 0 }
+  const sub =
+    onThisCard ??
+    (await prisma.pushSubscription.findFirst({
+      where: { endpointHash, isActive: true },
+      orderBy: { lastUsedAt: 'desc' },
+    }))
   if (!sub || input.seenEndpoints?.has(sub.endpoint)) return { sent: 0 }
   const payload = await buildProfilePayload(input.profileId, input.partial, { allowPrivate: true })
   if (!payload) return { sent: 0 }
@@ -948,7 +1025,6 @@ const rotateEndpoint = async (input: {
       endpointHash: newHash,
       p256dh: input.keys.p256dh,
       auth: input.keys.auth,
-      isActive: true,
       lastUsedAt: new Date(),
     }
     if (oldHash === newHash) {
@@ -958,15 +1034,16 @@ const rotateEndpoint = async (input: {
     }
     const clash = await prisma.pushSubscription.findUnique({
       where: { profileId_endpointHash: { profileId: row.profileId, endpointHash: newHash } },
-      select: { id: true, audience: true },
+      select: { id: true, audience: true, isActive: true },
     })
     if (clash) {
       // New endpoint already saved on this card (client re-registered first): keep that row,
-      // never losing the owner role, and drop the dead one.
+      // never losing the owner role, and drop the dead one. An unfollowed row stays off.
       await prisma.pushSubscription.update({
         where: { id: clash.id },
         data: {
           ...keysAndState,
+          isActive: clash.isActive || row.isActive,
           audience: resolveStoredAudience(clash.audience, normalizeSubscriberKind(row.audience)),
         },
       })

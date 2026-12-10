@@ -73,7 +73,7 @@ const clearLive = catchAsyncError(async (req, res) => {
 const getActive = catchAsyncError(async (req, res) => {
   if (!req.user) throw new AppError(403, 'Unauthorized')
   const actor = await resolveActor(req.user.id)
-  const { banner, inbox } = await announcementService.getActiveForUser({
+  const { banner, inbox, cardBanners } = await announcementService.getActiveForUser({
     id: actor.id,
     email: actor.email,
     role: req.user.role,
@@ -82,9 +82,10 @@ const getActive = catchAsyncError(async (req, res) => {
   res.status(200).json({
     success: true,
     statusCode: 200,
-    message: banner || inbox.length ? 'Active announcement fetched' : 'No active announcement',
+    message: banner || cardBanners.length || inbox.length ? 'Active announcement fetched' : 'No active announcement',
     data: banner,
     inbox,
+    cardBanners,
   })
 })
 
