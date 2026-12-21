@@ -2875,7 +2875,7 @@ const saveContactCard = async (
     { ip: requestMeta?.ip, userAgent: requestMeta?.userAgent }
   )
   // Anonymous VCF download = unqualified contact-save activity (matrix §2.B / §18):
-  // push + card back-office only — no email, no lead SMS, no CRM lead.
+  // push + email + card back-office — no text, no CRM lead.
   //
   // The Save Contact popup sends the form (POST /save-guest-user, which already alerts the owner
   // with the visitor's name) and then downloads the file through here. Alerting again sent the owner
