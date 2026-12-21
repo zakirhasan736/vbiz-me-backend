@@ -54,8 +54,8 @@ describe('SMS entitlements by package', () => {
 })
 
 describe('Owner text-alert moments', () => {
-  it('texts owners for back-office schedules without admin fan-out', () => {
-    assert.match(meetingService, /notifyOwnerScheduleAlert/)
+  it('back-office schedules: no texts, no admin fan-out', () => {
+    assert.doesNotMatch(meetingService, /notifyOwnerScheduleAlert|smsService\./)
     assert.match(meetingService, /actorIsResponsibleOwner/)
     assert.doesNotMatch(meetingService, /Meeting admin email failed/)
   })
@@ -66,16 +66,17 @@ describe('Owner text-alert moments', () => {
     assert.doesNotMatch(smsService, /notifyScheduleSender/)
   })
 
-  it('texts the card owner for a new save and a public note, inside the monthly quota', () => {
-    assert.match(publicCard, /notifyProfilePhone\(\s*profile\.id,\s*'Saved contact'/)
-    assert.match(publicCard, /notifyProfilePhone\(profile\.id, 'Note'/)
+  it('no texts for contact saves or notes (push + email only); returning customers are texted', () => {
+    assert.doesNotMatch(publicCard, /'Saved contact'/)
+    assert.doesNotMatch(publicCard, /notifyProfilePhone\(profile\.id, 'Note'/)
+    assert.match(publicCard, /sendSms: textOwner,\s*smsTopic: 'Repeat view'/)
     assert.doesNotMatch(publicCard, /topic: 'Saved contact'[\s\S]{0,120}to: phone/)
     assert.doesNotMatch(publicCard, /We'll text you about this card/)
   })
 
-  it('texts owners for wishes with a view link (no MMS)', () => {
-    assert.match(crmReminder, /smsTopic:\s*'Wish'/)
-    assert.match(crmReminder, /smsLinkUrl: mediaUrls\.length \? ownerSms\.cardUrl : wishAbsoluteUrl/)
+  it('wishes are texted to the person they are for, not to the owner', () => {
+    assert.match(crmReminder, /smsTopic: 'Wish'/)
+    assert.doesNotMatch(crmReminder, /sendSms: true/)
     assert.match(crmReminder, /leadWishLink/)
   })
 

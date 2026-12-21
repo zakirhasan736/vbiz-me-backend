@@ -37,7 +37,7 @@ describe('CRM Wish & Outreach delivery timing', () => {
     assert.match(crmEventService, /async function notifyCrmEventChange/)
     assert.match(crmEventService, /kind: 'rescheduled'/)
     assert.match(crmEventService, /kind: 'cancelled'/)
-    assert.match(crmEventService, /notifyScheduleChanged/)
+    assert.doesNotMatch(crmEventService, /notifyScheduleChanged/)
   })
 
   it('at startsAt delivers lead email+SMS link and confirms the card owner (inbox/email/push/SMS)', () => {
@@ -99,7 +99,7 @@ describe('CRM Wish & Outreach exact-time and send-now delivery', () => {
     assert.match(crmEventService, /zonedNowDateTime\(timezone\)/)
     assert.match(crmEventService, /deliverCrmEventById\(row\.id\)/)
     assert.match(crmEventService, /for \(const profileId of sendNow \? \[\] : targetProfileIds\)/)
-    assert.match(crmEventService, /status === 'Scheduled' && !sendNow\) \{\n\s*void smsService\.notifyScheduleCreated/)
+    assert.doesNotMatch(crmEventService, /notifyScheduleCreated/)
   })
 
   it('rejects an unreadable send time instead of sending at midnight', () => {

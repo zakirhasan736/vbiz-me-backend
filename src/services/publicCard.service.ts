@@ -53,6 +53,7 @@ import {
   RETURNING_SAVED_GUEST_EVENT,
   returningGuestDayKey,
   returningGuestEventKey,
+  returningGuestShouldText,
   wonReturningGuestClaim,
 } from '../utils/returningSavedGuest'
 import { buildSaveContactFields } from '../utils/saveContactPayload'
@@ -64,7 +65,6 @@ import profileService from './profile.service'
 import { getPublicAssistantSupplement } from './profileAssistant.service'
 import pushService, { mediaFromProfile } from './push.service'
 import { mergeSeoSettingsWithDefaults } from './seoMetadata.service'
-import smsService from './sms.service'
 
 /** Only corporate team member cards can hide owner media. Single and owner cards show everything. */
 const hiddenOwnerMediaOnPublicCard = async (
@@ -2611,12 +2611,7 @@ const saveGuestUser = async (
           },
         })
         .catch((error) => logger.error('Owner contact-save upgrade notify failed', { profileId: profile.id, error }))
-      void smsService.notifyProfilePhone(
-        profile.id,
-        'Saved contact',
-        `${displayName} shared contact details on your card.`,
-        { eventKey: `owner_sms:saved_contact:${profile.id}:${updated.id}` }
-      )
+      // No text: texts go out only for 1-on-1, Wish & Outreach and returning customers.
     }
 
     return {
@@ -2680,7 +2675,8 @@ const saveGuestUser = async (
       category: 'contact_save',
       topic: qualifiedLead ? 'crm' : 'card',
       href: ownerArea,
-      sendEmail: qualifiedLead,
+      // Every save is emailed (texts are only for 1-on-1, Wish & Outreach and returning customers).
+      sendEmail: true,
       emailSubject: qualifiedLead
         ? `CRM Leads: New lead — ${displayName}`
         : `Contact Saves: ${displayName} saved your card`,
@@ -2698,15 +2694,7 @@ const saveGuestUser = async (
       }),
     })
     .catch((error) => logger.error('Owner contact-save inbox notify failed', { profileId: profile.id, error }))
-
-  if (qualifiedLead) {
-    void smsService.notifyProfilePhone(
-      profile.id,
-      'Saved contact',
-      `${displayName} shared contact details on your card.`,
-      { eventKey: `owner_sms:saved_contact:${profile.id}:${row.id}` }
-    )
-  }
+  // No text for a contact save (push + email + inbox only). Texts: 1-on-1, Wish & Outreach, returning customers.
 
   return {
     id: row.id,
@@ -2803,10 +2791,7 @@ const saveNote = async (profileId: string, content: string, options: PublicNoteO
   })
   const notePreview = content.trim().slice(0, 120)
   const authorLabel = authorName || 'A visitor'
-  // Public note texts the exact card owner only, inside the monthly SMS quota.
-  void smsService.notifyProfilePhone(profile.id, 'Note', `${authorLabel} left a note on this card.`, {
-    eventKey: `owner_sms:note:${note.id}`,
-  })
+  // Notes: push + email + inbox, no text (texts are for 1-on-1, Wish & Outreach, returning customers).
   void exactOwnerNotifyService
     .notifyExactCardOwnerInbox({
       profileId: profile.id,
@@ -2918,7 +2903,8 @@ const saveContactCard = async (
       category: 'contact_save',
       topic: 'card',
       href: buildOwnerBackofficePath('contacts'),
-      sendEmail: false,
+      sendEmail: true,
+      emailSubject: `Contact Saves: someone saved your contact from ${cardLabel}`,
       push: savedContactPush({
         qualifiedLead: false,
         named: false,
@@ -3021,7 +3007,7 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
         meta: { path: ['guestId'], equals: guestId },
       },
       orderBy: { updatedAt: 'desc' },
-      select: { id: true, fullName: true, email: true, phone: true },
+      select: { id: true, fullName: true, email: true, phone: true, createdAt: true },
     }),
     prisma.eventLog.findFirst({
       where: {
@@ -3029,7 +3015,8 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
         eventType: 'save_guest_user',
         payload: { path: ['guestId'], equals: guestId },
       },
-      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, createdAt: true },
     }),
     prisma.eventLog.findFirst({
       where: {
@@ -3037,7 +3024,8 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
         eventType: 'save_contact_download',
         payload: { path: ['guestId'], equals: guestId },
       },
-      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, createdAt: true },
     }),
     // One owner alert per saved viewer per Eastern calendar day (not per refresh / not 10 texts).
     prisma.eventLog.findFirst({
@@ -3106,7 +3094,14 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
 
   const eventKey = returningGuestEventKey(profile.id, guestId, claim.id)
 
-  // Push + email + inbox via exact owner. Never savers / other cards / admin broadcast. No SMS.
+  // Text the owner only when the contact was saved on an earlier day (a same-day revisit is still
+  // push + email). The daily claim above already limits this to one alert per person per day.
+  const savedAt = [savedGuest?.createdAt, saveFormEvent?.createdAt, saveVcfEvent?.createdAt]
+    .filter((d): d is Date => d instanceof Date)
+    .sort((a, b) => a.getTime() - b.getTime())[0]
+  const textOwner = returningGuestShouldText(savedAt, dayKey)
+
+  // Push + email + inbox (+ one text a day, see above) via exact owner. Never savers / other cards / admin broadcast.
   void exactOwnerNotifyService
     .notifyExactCardOwnerInbox({
       profileId: profile.id,
@@ -3117,6 +3112,9 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
       eventKey,
       href: buildOwnerBackofficePath('contacts'),
       sendEmail: true,
+      sendSms: textOwner,
+      smsTopic: 'Repeat view',
+      smsDetail: `${guestName} is viewing your card again.`,
       push: {
         title,
         body,
