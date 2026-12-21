@@ -273,26 +273,31 @@ export const mediaFromProfile = (profile: ProfileMediaSource) => {
   return { icon, badge: icon, image: icon, avatarUrl: icon, avatarImageUrl: icon }
 }
 
+const clip = (value: string | undefined, max: number) => {
+  const text = (value || '').trim()
+  if (!text) return ''
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+/** Minimal encrypted payload. Web Push is ~4 KB after encryption; duplicates waste that budget. */
 const webPushBody = (payload: PushPayload) => {
   const icon = stillImageUrl(payload.icon) || stillImageUrl(payload.avatarUrl) || stillImageUrl(payload.avatarImageUrl)
-  const body: Record<string, unknown> = {
-    title: payload.title,
-    body: payload.body,
-    type: payload.type,
-    slug: payload.slug,
-    url: payload.url,
-    businessName: payload.businessName,
-    profile_id: payload.profile_id,
-    profileId: payload.profileId,
-    ...(payload.eventId ? { eventId: payload.eventId } : {}),
+  const profileId = payload.profileId || payload.profile_id
+  const body: Record<string, unknown> = {}
+  const set = (key: string, value: unknown) => {
+    if (value === undefined || value === null || value === '') return
+    body[key] = value
   }
-  if (icon) {
-    body.icon = icon
-    body.badge = stillImageUrl(payload.badge) || icon
-    body.image = stillImageUrl(payload.image) || icon
-    body.avatarUrl = stillImageUrl(payload.avatarUrl) || icon
-    body.avatarImageUrl = stillImageUrl(payload.avatarImageUrl) || icon
-  }
+  set('title', clip(payload.title, 80))
+  set('body', clip(payload.body, 180))
+  set('type', payload.type)
+  set('slug', payload.slug)
+  set('url', payload.url)
+  set('businessName', clip(payload.businessName, 60))
+  set('profileId', profileId)
+  set('eventId', payload.eventId)
+  // One icon only. Service worker falls back from icon → avatar fields.
+  if (icon) set('icon', icon)
   return body
 }
 
