@@ -77,7 +77,7 @@ describe('Owner text-alert moments', () => {
   it('wishes are texted to the person they are for, not to the owner', () => {
     assert.match(crmReminder, /smsTopic: 'Wish'/)
     assert.doesNotMatch(crmReminder, /sendSms: true/)
-    assert.match(crmReminder, /leadWishLink/)
+    assert.match(crmReminder, /wishLink/)
   })
 
   it('dedupes returning viewers to one owner alert per Eastern day', () => {

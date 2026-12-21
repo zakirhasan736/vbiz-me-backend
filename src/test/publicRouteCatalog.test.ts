@@ -14,6 +14,7 @@ const EXPECTED_PUBLIC_ROUTES = [
   'GET /v/:slug/redirect',
   'GET /cards/:slug/bootstrap',
   'GET /post-types',
+  'GET /wishes/:token',
   'GET /profiles/:id/settings',
   'GET /profiles/:id/announcement',
   'POST /profiles/:id/announcement/dismiss',
