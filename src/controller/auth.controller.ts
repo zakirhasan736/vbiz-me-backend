@@ -16,6 +16,7 @@ import {
   IVerifyPasswordSetupBody,
 } from '../interfaces/auth.interface'
 import authService from '../services/auth.service'
+import { getOwnerAlertPrefs, updateOwnerAlertPrefs } from '../services/ownerAlertPrefs.service'
 import authUtils from '../utils/auth.utils'
 import catchAsyncError from '../utils/catchAsyncError'
 import { ACCOUNT_LOOKUP_OK_MESSAGE } from '../utils/publicSignup'
@@ -223,6 +224,18 @@ const update = catchAsyncError(async (req, res) => {
   })
 })
 
+const alertPreferences = catchAsyncError(async (req, res) => {
+  if (!req.user?.id) throw new AppError(401, 'Unauthorized')
+  const data = await getOwnerAlertPrefs(req.user.id)
+  sendResponse(res, { success: true, statusCode: 200, data, message: 'Alert preferences' })
+})
+
+const updateAlertPreferences = catchAsyncError(async (req, res) => {
+  if (!req.user?.id) throw new AppError(401, 'Unauthorized')
+  const data = await updateOwnerAlertPrefs(req.user.id, req.body as { email?: boolean; sms?: boolean; push?: boolean })
+  sendResponse(res, { success: true, statusCode: 200, data, message: 'Alert preferences saved' })
+})
+
 const persistTours = catchAsyncError(async (req, res) => {
   const user = req.user
   if (!user?.id) {
@@ -316,6 +329,8 @@ const authController = {
   deactivateAccount,
   update,
   persistTours,
+  alertPreferences,
+  updateAlertPreferences,
   author,
   logout,
   refreshToken,

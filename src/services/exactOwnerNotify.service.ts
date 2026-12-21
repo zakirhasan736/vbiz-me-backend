@@ -11,6 +11,7 @@ import type { SmsTopic } from '../utils/smsMessage'
 import announcementService from './announcement.service'
 import { cardEmailBranding } from './cardEmailBranding.service'
 import { recordNotificationDeliveryAttempt } from './notificationDeliveryAudit.service'
+import { withOwnerEmailAlertsOn } from './ownerAlertPrefs.service'
 import pushService, { type PushPayload } from './push.service'
 import smsService from './sms.service'
 
@@ -295,7 +296,8 @@ export async function notifyExactCardOwnerInbox(opts: NotifyExactCardOwnerOpts):
       })
     // vBiz Me logo + this card's photo and name at the top, like the push alert.
     const card = await cardEmailBranding(owner.profileId)
-    for (const email of owner.emails) {
+    // Owners who switched email alerts off (Settings → Notifications) get push/inbox only.
+    for (const email of await withOwnerEmailAlertsOn(owner.emails)) {
       void authUtils
         .sendEmail({ receiverMail: email, subject, html, card })
         .then(() => {
@@ -435,7 +437,13 @@ export async function notifyUserInbox(opts: {
     )
   }
 
-  if (opts.sendEmail !== false && email && config.ZOHO_EMAIL_USER && config.ZOHO_EMAIL_PASSWORD) {
+  if (
+    opts.sendEmail !== false &&
+    email &&
+    config.ZOHO_EMAIL_USER &&
+    config.ZOHO_EMAIL_PASSWORD &&
+    (await withOwnerEmailAlertsOn([email])).length
+  ) {
     const subject = opts.emailSubject?.trim() || opts.title
     const html =
       opts.emailHtml ||

@@ -23,6 +23,7 @@ import type {
 import announcementService from './announcement.service'
 import calendarIntegrationService from './calendarIntegration.service'
 import { cardEmailBranding } from './cardEmailBranding.service'
+import { withOwnerEmailAlertsOn } from './ownerAlertPrefs.service'
 import pushService from './push.service'
 
 type Actor = { id: string; email: string; name?: string | null }
@@ -313,7 +314,7 @@ async function sendMeetingEmails(input: {
   const adminSubject = `Scheduled: ${input.meeting.type} with ${input.meeting.host}`
 
   const card = await cardEmailBranding(input.meeting.profileId)
-  for (const email of input.ownerEmails) {
+  for (const email of await withOwnerEmailAlertsOn(input.ownerEmails)) {
     void authUtils
       .sendEmail({
         receiverMail: email,
