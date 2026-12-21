@@ -4146,13 +4146,13 @@ const patchContact = async (
     const cardName = row.profile?.name?.trim() || 'a vBiz card'
     const frontendBase = (config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')
     const cardUrl = row.profile?.slug ? buildFrontendPublicCardUrl(frontendBase, row.profile.slug) : ''
-    const replyPreview = replyText.length > 160 ? `${replyText.slice(0, 157).trimEnd()}…` : replyText
     void exactOwnerNotifyService
       .notifyVisitorChannels({
         email: row.email,
         phone: row.phone,
         title: `${cardName} replied to your message`,
-        body: `${cardName} replied: “${replyPreview}”${cardUrl ? ' Tap to open the card.' : ''}`,
+        // Reply text stays in the email; quoted free text on the lock screen trips Chrome's spam check.
+        body: `${cardName} replied to your message on vBiz Me. Tap to read it.`,
         emailHtml: `<div style="font-family:sans-serif;line-height:1.5"><p><strong>${escapeHtml(cardName)}</strong> replied to your message:</p><p>${escapeHtml(replyText)}</p>${
           cardUrl
             ? `<p><a href="${escapeHtml(cardUrl)}" style="display:inline-block;padding:10px 16px;background:#0f766e;color:#fff;text-decoration:none;border-radius:8px;font-weight:700">Open ${escapeHtml(cardName)}</a></p>`
@@ -4177,7 +4177,7 @@ const patchContact = async (
             profileId: row.profile.id,
             partial: {
               title: `${cardName} replied to your note`,
-              body: `${cardName} replied: “${replyPreview}”`,
+              body: `${cardName} replied to your note. Tap to read it on their card.`,
               type: 'contact_updates',
               ...(cardUrl ? { url: cardUrl } : {}),
             },

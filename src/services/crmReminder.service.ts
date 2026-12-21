@@ -557,7 +557,9 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         email: email || null,
         phone: lead.phone,
         title: leadPush.title,
-        body: `${leadPush.body} View: ${leadWishLink}`,
+        // Link goes in the push URL, not the text (a link in the body helps trip Chrome's spam check).
+        body: leadPush.body,
+        pushUrl: leadWishLink,
         emailHtml: html,
         smsTopic: 'Wish',
         smsDetail: wishSms.detail,

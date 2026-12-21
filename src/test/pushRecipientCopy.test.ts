@@ -34,8 +34,10 @@ describe('pushRecipientCopy', () => {
       time: '10:00 AM',
       timezone: 'America/New_York',
     })
-    assert.match(lead.title, /Acme sent you/)
-    assert.match(lead.body, /Hi Jordan/)
+    assert.match(lead.title, /from Acme/)
+    // No quoted free text / greeting on the lock screen (Chrome Android spam check).
+    assert.doesNotMatch(lead.body, /“|Hi Jordan/)
+    assert.doesNotMatch(owner.body, /“/)
     assert.match(owner.title, /Wish delivered/)
     assert.match(owner.body, /2 leads/)
   })

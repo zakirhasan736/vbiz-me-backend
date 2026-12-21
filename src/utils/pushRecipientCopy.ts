@@ -1,6 +1,11 @@
 /**
  * Explicit push titles/bodies so recipients know why they got the alert
  * and which role they are in (card owner, CRM lead, assignee, scheduler).
+ *
+ * Lock-screen rules (Chrome on Android hides alerts its on-device model rates as spam, reading
+ * title + body + button text): say who it is from and which card, keep it short, and never put
+ * quoted free text, email addresses, phone numbers or links on the lock screen. The full message
+ * is in the app, inbox and email.
  */
 
 export type PushRecipientRole = 'card_owner' | 'crm_lead' | 'assignee' | 'scheduler' | 'public_follower'
@@ -36,16 +41,10 @@ export function wishLeadPush(input: {
   description?: string | null
 }): { title: string; body: string } {
   const type = input.type.trim() || 'Wish'
-  const preview = input.description?.trim()
-  const host = input.host.trim() || 'Your contact'
-  const greeting = input.recipientName?.trim() ? `Hi ${input.recipientName.trim()}, ` : ''
+  const host = truncate(input.host.trim() || 'Your contact', 50)
   return {
-    title: `${host} sent you a ${type}`,
-    body: truncate(
-      preview
-        ? `${greeting}${host} sent you a ${type} message: “${preview}”`
-        : `${greeting}${host} sent you a ${type} message on ${input.date} at ${input.time}. Open it to view the details.`
-    ),
+    title: truncate(`${type} from ${host}`, 80),
+    body: `${host} sent you a ${type} message through their vBiz Me card. Tap to read it.`,
   }
 }
 
@@ -60,14 +59,9 @@ export function wishOwnerDeliveredPush(input: {
 }): { title: string; body: string } {
   const type = input.type.trim() || 'Wish'
   const leads = input.leadCount === 1 ? '1 lead' : `${input.leadCount} leads`
-  const preview = input.description?.trim()
   return {
-    title: `Wish delivered: ${type}`,
-    body: truncate(
-      preview
-        ? `Your ${type} message was delivered to ${leads} on ${input.date} at ${input.time} (${input.timezone}). Message: “${preview}”`
-        : `Your ${type} message was delivered to ${leads} on ${input.date} at ${input.time} (${input.timezone}). Open Wish & Outreach for delivery details.`
-    ),
+    title: truncate(`Wish delivered: ${type}`, 80),
+    body: `Your ${type} message was delivered to ${leads} at ${input.time} (${input.timezone}). Open Wish & Outreach for details.`,
   }
 }
 
@@ -82,7 +76,7 @@ export function scheduleOwnerPush(input: {
 }): { title: string; body: string } {
   const type = input.type.trim() || 'Session'
   const host = input.host.trim() || 'your contact'
-  const join = input.meetLink ? ' Tap to join the meeting.' : ' Open CRM to review.'
+  const join = input.meetLink ? ' Tap to open the meeting link.' : ' Open vBiz Me to review.'
   if (input.phase === 'booked') {
     return {
       title: `Scheduled: ${type}`,
@@ -111,11 +105,10 @@ export function noteOwnerPush(input: {
     }
   }
   return {
-    title: `Card owner · CRM note: ${noteTitle}`,
-    body: truncate(
-      input.preview?.trim() ||
-        (actor ? `${actor} added a CRM note on your card. Open CRM Notes to review.` : 'Open CRM Notes to review.')
-    ),
+    title: truncate(`Card owner · CRM note: ${noteTitle}`, 80),
+    body: actor
+      ? `${truncate(actor, 40)} added a CRM note on your card. Open vBiz Me to read it.`
+      : 'A CRM note was added on your card. Open vBiz Me to read it.',
   }
 }
 
@@ -127,11 +120,10 @@ export function noteAssigneePush(input: { title: string; preview?: string | null
   const noteTitle = input.title.trim() || 'CRM note'
   const actor = input.actorName?.trim()
   return {
-    title: `Assigned to you · CRM note: ${noteTitle}`,
-    body: truncate(
-      input.preview?.trim() ||
-        (actor ? `${actor} assigned you a CRM note. Open CRM Notes to continue.` : 'Open CRM Notes to continue.')
-    ),
+    title: truncate(`Assigned to you · CRM note: ${noteTitle}`, 80),
+    body: actor
+      ? `${truncate(actor, 40)} assigned you a CRM note. Open vBiz Me to read it.`
+      : 'You were assigned a CRM note. Open vBiz Me to read it.',
   }
 }
 
@@ -184,11 +176,11 @@ export function fallbackPushBody(type: string, businessName: string): string {
     case 'business_hours':
       return `${name} updated card details. Tap to open the updated area.`
     case 'meeting_alert':
-      return 'Open CRM for details. This alert is for the responsible card owner or assignee — not public followers.'
+      return 'You have a new schedule or CRM update. Open vBiz Me for details.'
     case 'viewer_return':
       return 'A visitor opened your card again. Open Contact Saves to review.'
     case 'save_contact':
-      return `Someone interacted with ${name}'s contact details. Open Contact Saves or CRM Leads for the submitted information.`
+      return `Someone saved the contact from ${name}. Open vBiz Me to see who.`
     default:
       return `${name} updated a section on their public card. Tap to open it.`
   }
