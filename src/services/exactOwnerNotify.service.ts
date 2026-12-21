@@ -9,6 +9,7 @@ import { directCardOwnerId, ownerDeviceCardWhere } from '../utils/pushAudience'
 import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
 import type { SmsTopic } from '../utils/smsMessage'
 import announcementService from './announcement.service'
+import { cardEmailBranding } from './cardEmailBranding.service'
 import { recordNotificationDeliveryAttempt } from './notificationDeliveryAudit.service'
 import pushService, { type PushPayload } from './push.service'
 import smsService from './sms.service'
@@ -292,9 +293,11 @@ export async function notifyExactCardOwnerInbox(opts: NotifyExactCardOwnerOpts):
         cardName: owner.cardName,
         details: opts.emailDetails,
       })
+    // vBiz Me logo + this card's photo and name at the top, like the push alert.
+    const card = await cardEmailBranding(owner.profileId)
     for (const email of owner.emails) {
       void authUtils
-        .sendEmail({ receiverMail: email, subject, html })
+        .sendEmail({ receiverMail: email, subject, html, card })
         .then(() => {
           channels.email = 'sent'
           return recordNotificationDeliveryAttempt({
@@ -472,17 +475,23 @@ export async function notifyVisitorChannels(opts: {
    * Used for scheduled wish delivery to selected leads — not for public card-saver fan-out.
    */
   allowPush?: boolean
+  /** Card the message is from: photo + name in the email header, sender "<card> via vBiz Me". */
+  cardProfileId?: string | null
 }): Promise<void> {
   const email = opts.email?.trim().toLowerCase() || ''
   const phone = opts.phone?.trim() || ''
 
   if (email) {
     if (opts.emailHtml) {
+      const card =
+        (await cardEmailBranding(opts.cardProfileId)) || (opts.cardName ? { cardName: opts.cardName } : undefined)
       void authUtils
         .sendEmail({
           receiverMail: email,
           subject: opts.title,
           html: opts.emailHtml,
+          card,
+          onBehalfOfCard: Boolean(card?.cardName),
         })
         .catch((error) => logger.error('Visitor email notify failed', { email, error }))
     }

@@ -22,6 +22,7 @@ import type {
 } from '../zodValidation/meeting.zod'
 import announcementService from './announcement.service'
 import calendarIntegrationService from './calendarIntegration.service'
+import { cardEmailBranding } from './cardEmailBranding.service'
 import pushService from './push.service'
 import smsService from './sms.service'
 
@@ -312,11 +313,13 @@ async function sendMeetingEmails(input: {
   const subject = `Upcoming session: ${input.meeting.type} on ${input.meeting.date}`
   const adminSubject = `Scheduled: ${input.meeting.type} with ${input.meeting.host}`
 
+  const card = await cardEmailBranding(input.meeting.profileId)
   for (const email of input.ownerEmails) {
     void authUtils
       .sendEmail({
         receiverMail: email,
         subject,
+        card,
         html: meetingEmailHtml({
           recipientName: input.ownerDisplayName || 'vCard owner',
           type: input.meeting.type,
@@ -340,6 +343,7 @@ async function sendMeetingEmails(input: {
     void authUtils
       .sendEmail({
         receiverMail: actorEmail,
+        card,
         subject: adminSubject,
         html: meetingEmailHtml({
           recipientName: input.actor.name?.trim() || 'Card owner',

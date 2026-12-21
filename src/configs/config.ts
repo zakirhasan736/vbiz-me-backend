@@ -42,6 +42,8 @@ const {
   ZOHO_SMTP_SECURE,
   ZOHO_EMAIL_USER,
   ZOHO_EMAIL_PASSWORD,
+  MAIL_FROM_NAME,
+  MAIL_FROM_ADDRESS,
   RESEND_MAIL_MINUTES,
   OTP_EXPIRE_MINUTES,
   FORGOT_PASSWORD_EXPIRY_MINUTES,
@@ -193,6 +195,13 @@ export default {
   AI_ASSISTANCE_ADDON_PRICE_CENTS: Math.max(100, Number(AI_ASSISTANCE_ADDON_PRICE_CENTS) || 1000),
   ZOHO_EMAIL_USER: (ZOHO_EMAIL_USER || '').trim() || undefined,
   ZOHO_EMAIL_PASSWORD: (ZOHO_EMAIL_PASSWORD || '').trim() || undefined,
+  /** Display name recipients see instead of the bare mailbox address. */
+  MAIL_FROM_NAME: (MAIL_FROM_NAME || 'vBiz Me').trim() || 'vBiz Me',
+  /**
+   * Optional From address, e.g. hello@vbizme.com. Must be the Zoho login or an alias verified in
+   * Zoho Mail for that account (Zoho rejects anything else). Defaults to ZOHO_EMAIL_USER.
+   */
+  MAIL_FROM_ADDRESS: (MAIL_FROM_ADDRESS || '').trim() || undefined,
   MAIL_SMTP: {
     HOST: (ZOHO_SMTP_HOST || 'smtp.zoho.com').trim() || 'smtp.zoho.com',
     PORT: Number(ZOHO_SMTP_PORT) || 587,
