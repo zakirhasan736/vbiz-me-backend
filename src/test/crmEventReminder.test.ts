@@ -46,13 +46,10 @@ describe('Schedule / Book Discussion meeting notifications', () => {
     assert.match(reminderService, /Session starting:/)
   })
 
-  it('texts guest + card owner on schedule (not admin); reminder ~30 minutes before', () => {
-    assert.match(reminderService, /processScheduleSmsReminders\(leadMinutes\)/)
-    assert.match(reminderService, /schedule_sms_reminder/)
-    assert.match(meetingService, /notifyScheduleCreated/)
-    assert.match(meetingService, /notifyOwnerScheduleAlert/)
-    assert.match(reminderService, /notifyScheduleReminder/)
-    assert.match(readFileSync(join(here, '../services/crmEvent.service.ts'), 'utf8'), /notifyScheduleCreated/)
+  it('schedules never send texts (texts are only 1-on-1, Wish & Outreach, returning customers)', () => {
+    assert.doesNotMatch(reminderService, /processScheduleSmsReminders|notifyScheduleReminder/)
+    assert.doesNotMatch(meetingService, /notifyScheduleCreated|notifyOwnerScheduleAlert/)
+    assert.doesNotMatch(readFileSync(join(here, '../services/crmEvent.service.ts'), 'utf8'), /smsService\./)
   })
 
   it('notifies meeting sender via inbox only when they are the responsible card owner', () => {

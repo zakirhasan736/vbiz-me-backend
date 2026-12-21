@@ -11,6 +11,7 @@ import {
   formatReturningViewWhen,
   returningGuestDayKey,
   returningGuestEventKey,
+  returningGuestShouldText,
   wonReturningGuestClaim,
 } from '../utils/returningSavedGuest'
 
@@ -52,9 +53,13 @@ describe('returning saved guest — copy and claim helpers', () => {
 })
 
 describe('returning saved guest — wiring contract', () => {
-  it('dispatches owner push, email, and inbox without SMS', () => {
+  it('dispatches owner push, email, inbox, and one text a day after an earlier-day save', () => {
     assert.doesNotMatch(publicCardService, /sendSms:\s*true/)
-    assert.doesNotMatch(publicCardService, /smsTopic:\s*'Repeat view'/)
+    assert.match(publicCardService, /sendSms: textOwner,\s*smsTopic: 'Repeat view'/)
+    const today = returningGuestDayKey(new Date('2026-12-22T15:00:00.000Z'))
+    assert.equal(returningGuestShouldText(new Date('2026-12-21T15:00:00.000Z'), today), true)
+    assert.equal(returningGuestShouldText(new Date('2026-12-22T13:00:00.000Z'), today), false)
+    assert.equal(returningGuestShouldText(undefined, today), false)
     assert.match(publicCardService, /type:\s*'viewer_return'/)
     assert.match(publicCardService, /topic:\s*'card'/)
     assert.match(publicCardService, /eventKey/)

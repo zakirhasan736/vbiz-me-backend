@@ -46,3 +46,15 @@ export function wonReturningGuestClaim(claimId: string, siblingIdsOldestFirst: s
   if (!claimId || !siblingIdsOldestFirst.length) return false
   return siblingIdsOldestFirst[0] === claimId
 }
+
+/**
+ * Returning customer text to the card owner: only when they saved the contact on an earlier
+ * (Eastern) day than today. One per person per day is enforced by the daily claim.
+ */
+export function returningGuestShouldText(
+  savedAt: Date | undefined,
+  todayKey: string = returningGuestDayKey()
+): boolean {
+  if (!savedAt) return false
+  return returningGuestDayKey(savedAt) < todayKey
+}

@@ -85,11 +85,11 @@ describe('profile persistence safeguards', () => {
     assert.match(publicCardService, /meta: \{ path: \['guestId'\], equals: guestId \}/)
     assert.match(publicCardService, /eventType: 'save_contact_download'/)
     assert.match(publicCardService, /eventType: RETURNING_SAVED_GUEST_EVENT/)
-    // Exact card owner only — push + email + inbox. Repeat views do not send SMS.
+    // Exact card owner only — push + email + inbox, plus one text a day after an earlier-day save.
     assert.match(publicCardService, /exactOwnerNotifyService/)
     assert.match(publicCardService, /type: 'viewer_return'/)
     assert.doesNotMatch(publicCardService, /sendSms:\s*true/)
-    assert.doesNotMatch(publicCardService, /smsTopic:\s*'Repeat view'/)
+    assert.match(publicCardService, /sendSms: textOwner,\s*smsTopic: 'Repeat view'/)
     assert.match(publicCardService, /wonReturningGuestClaim/)
   })
 

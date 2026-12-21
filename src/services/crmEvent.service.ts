@@ -30,7 +30,6 @@ import calendarIntegrationService from './calendarIntegration.service'
 import { armCrmWish, cancelCrmWishTimer } from './crmWishScheduler'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import { computeStartsAt } from './meeting.service'
-import smsService from './sms.service'
 
 type CrmEventRow = {
   id: string
@@ -422,15 +421,7 @@ async function notifyCrmEventChange(input: {
       .catch((error) => logger.error('CRM event change owner notify failed', { profileId, error }))
   }
 
-  void smsService.notifyScheduleChanged({
-    guestUserDataId: row.guestUserDataId,
-    profileId: row.profileId,
-    groupProfileIds: row.groupProfileIds,
-    detail:
-      kind === 'cancelled'
-        ? `${actorLabel} cancelled ${row.type} with you on ${row.date} at ${row.time}.`
-        : `${actorLabel} moved ${row.type} with you to ${row.date} at ${row.time}.`,
-  })
+  // No text when a wish is moved or cancelled (push + email above). Texts: the wish itself, 1-on-1, returning customers.
 }
 
 async function listEventsForAccess(access: CrmAccessContext, whereExtra: Prisma.CrmEventWhereInput = {}) {
@@ -726,19 +717,8 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
       .catch((error) => logger.error('CRM wish owner schedule confirm failed', { profileId, error }))
   }
 
-  // Do not email/push guests on create. Delivery (email) runs at startsAt in crmReminder.
-  // Optional SMS schedule notice may still text the lead phone (not a public saver Web Push).
-  if (status === 'Scheduled' && !sendNow) {
-    void smsService.notifyScheduleCreated({
-      guestUserDataId,
-      profileId: row.profileId,
-      groupProfileIds: row.groupProfileIds,
-      senderName: actorLabel,
-      type: row.type,
-      date: row.date,
-      time: row.time,
-    })
-  }
+  // Nothing goes to the lead on create (no "wish scheduled" text either): they get the wish itself
+  // by email + text at the send time (crmReminder).
 
   return serializeCrmEvent(row)
 }

@@ -118,9 +118,10 @@ describe('notification matrix — Section 18 routing contracts', () => {
     assert.match(publicCardService, /upgraded_to_lead/)
   })
 
-  it('anonymous VCF save never emails the owner (unqualified contact-save)', () => {
+  it('anonymous VCF save emails + pushes the owner, never texts (unqualified contact-save)', () => {
     assert.match(publicCardService, /Anonymous VCF download = unqualified/)
-    assert.match(publicCardService, /sendEmail: false/)
+    assert.doesNotMatch(publicCardService, /sendEmail: false/)
+    assert.doesNotMatch(publicCardService, /'Saved contact'/)
   })
 
   it('routes guest 1-on-1 inbox notices to card back-office topic, not CRM', () => {

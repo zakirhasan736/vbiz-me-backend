@@ -24,7 +24,6 @@ import announcementService from './announcement.service'
 import calendarIntegrationService from './calendarIntegration.service'
 import { cardEmailBranding } from './cardEmailBranding.service'
 import pushService from './push.service'
-import smsService from './sms.service'
 
 type Actor = { id: string; email: string; name?: string | null }
 
@@ -541,27 +540,7 @@ async function notifyMeetingCreated(actor: Actor, meeting: MeetingRow, meetLabel
   if (actorIsResponsibleOwner) {
     await notifySenderAnnouncement(actor, meeting, meetLabel)
   }
-  // Conversation SMS only: guest ↔ card owner. Never staff admin fan-out.
-  // Guest (if a lead is attached):
-  void smsService.notifyScheduleCreated({
-    guestUserDataId: meeting.guestUserDataId,
-    profileId: meeting.profileId,
-    groupProfileIds: meeting.groupProfileIds,
-    senderName: actor.name?.trim() || 'vBiz Me',
-    type: meeting.type,
-    date: meeting.date,
-    time: meeting.time,
-    linkUrl: meeting.meetLink || undefined,
-  })
-  // Card owner (tier quota — Free skips SMS, keeps push/email/inbox):
-  void smsService.notifyOwnerScheduleAlert({
-    profileId: meeting.profileId,
-    groupProfileIds: meeting.groupProfileIds,
-    detail: `${meeting.type} scheduled with ${meeting.host} on ${meeting.date} at ${meeting.time}.`,
-    linkUrl:
-      meeting.meetLink ||
-      `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}${buildOwnerBackofficePath('calendar')}`,
-  })
+  // Schedules: push + email + inbox, no texts (texts are for 1-on-1, Wish & Outreach, returning customers).
 }
 
 async function notifySenderAnnouncement(actor: Actor, meeting: MeetingRow, meetLabel: string) {

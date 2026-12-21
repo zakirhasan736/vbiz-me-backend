@@ -10,7 +10,6 @@ import announcementService from './announcement.service'
 import crmEventService from './crmEvent.service'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import pushService from './push.service'
-import smsService from './sms.service'
 
 type SystemActor = {
   id: string
@@ -572,15 +571,8 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
       .catch((error) => logger.error('CRM wish lead notify failed', { error, leadId: lead.id, crmEventId: event.id }))
   }
 
-  // Card owner only: inbox + email + push + SMS (link to view wish — no MMS media).
+  // Card owner only: inbox + email + push (the text goes to the person the wish is for).
   const wishHref = buildOwnerBackofficePath('wish')
-  const wishAbsoluteUrl = `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}${wishHref}`
-  const ownerSms = fitWishSms({
-    topic: 'Wish',
-    cardName: wishCard?.name || event.host || 'vBiz card',
-    detail: `${event.type} wish was sent.`,
-    urls: mediaUrls.length ? mediaUrls : [wishAbsoluteUrl],
-  })
   for (const profileId of ownerProfileIds) {
     void exactOwnerNotifyService
       .notifyExactCardOwnerInbox({
@@ -592,10 +584,7 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         eventKey: `crm_wish_delivered:${event.id}:${profileId}`,
         href: wishHref,
         sendEmail: true,
-        sendSms: true,
-        smsTopic: 'Wish',
-        smsDetail: ownerSms.detail,
-        smsLinkUrl: mediaUrls.length ? ownerSms.cardUrl : wishAbsoluteUrl,
+        // The wish is texted to the person it is for; the owner's confirmation is push + email only.
         push: {
           // One notification per device even when the owner has several cards in a group wish.
           eventId: `crm_wish_delivered:${event.id}`,
@@ -667,72 +656,6 @@ async function processCrmEventReminders() {
   }
 }
 
-async function claimScheduleSmsReminder(kind: 'meetingId' | 'crmEventId', id: string) {
-  const existing = await prisma.eventLog.findFirst({
-    where: {
-      eventType: 'schedule_sms_reminder',
-      payload: { path: [kind], equals: id },
-    },
-    select: { id: true },
-  })
-  if (existing) return false
-  await prisma.eventLog.create({
-    data: {
-      eventType: 'schedule_sms_reminder',
-      payload: { [kind]: id },
-    },
-  })
-  return true
-}
-
-/** SMS only. About 30 minutes before today's schedule, and up to 30 minutes after if the run was late. */
-async function processScheduleSmsReminders(leadMinutes: number) {
-  const now = new Date()
-  const windowMs = leadMinutes * 60 * 1000
-  const from = new Date(now.getTime() - windowMs)
-  const to = new Date(now.getTime() + windowMs)
-
-  const meetings = await prisma.meeting.findMany({
-    where: { status: 'Scheduled', startsAt: { gte: from, lte: to } },
-    take: 50,
-    select: {
-      id: true,
-      host: true,
-      type: true,
-      date: true,
-      time: true,
-      profileId: true,
-      groupProfileIds: true,
-      guestUserDataId: true,
-      createdById: true,
-    },
-  })
-  for (const meeting of meetings) {
-    if (!(await claimScheduleSmsReminder('meetingId', meeting.id))) continue
-    await smsService.notifyScheduleReminder(meeting)
-  }
-
-  const events = await prisma.crmEvent.findMany({
-    where: { status: 'Scheduled', startsAt: { gte: from, lte: to } },
-    take: 50,
-    select: {
-      id: true,
-      host: true,
-      type: true,
-      date: true,
-      time: true,
-      profileId: true,
-      groupProfileIds: true,
-      guestUserDataId: true,
-      createdById: true,
-    },
-  })
-  for (const event of events) {
-    if (!(await claimScheduleSmsReminder('crmEventId', event.id))) continue
-    await smsService.notifyScheduleReminder(event)
-  }
-}
-
 /** Run one reminder step; a failure is logged and never stops the steps after it. */
 async function runStep(name: string, step: () => Promise<void>) {
   try {
@@ -748,7 +671,7 @@ export async function runCrmReminders() {
   await runStep('wishes', processCrmEventReminders)
   await runStep('meetings', processMeetingReminders)
   await runStep('work notes', () => processWorkNoteReminders(leadMinutes))
-  await runStep('schedule sms', () => processScheduleSmsReminders(leadMinutes))
+  // No schedule text reminders: texts go out only for 1-on-1, Wish & Outreach and returning customers.
 }
 
 const crmReminderService = {
