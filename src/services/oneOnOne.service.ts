@@ -711,8 +711,9 @@ const createPublicRequest = async (input: CreatePublicRequestInput) => {
       // Keep the lock-screen copy short and plain. Chrome on Android runs an on-device spam
       // check on title + body; a stranger's free-text message plus email/phone reads like a
       // scam and got flagged "Possible spam". Full details stay in the inbox, email and back office.
-      title: `New 1-on-1 request · ${stakeholders.cardName}`.slice(0, 80),
-      body: `${guestName.slice(0, 40)} would like to meet with you. Open vBiz Me to see the request and reply.`,
+      // Plain business wording: "would like to meet with you" read like dating/scam text.
+      title: `1-on-1 request on ${stakeholders.cardName}`.slice(0, 80),
+      body: `${guestName.slice(0, 40)} sent a 1-on-1 request through your vBiz Me card. Review it in your Back Office.`,
     },
     stakeholders.slug
   )
