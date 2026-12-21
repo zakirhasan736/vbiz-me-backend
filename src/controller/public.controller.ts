@@ -6,6 +6,7 @@ import landingDemoCardService from '../services/landingDemoCard.service'
 import profileService from '../services/profile.service'
 import publicCardService from '../services/publicCard.service'
 import pushService from '../services/push.service'
+import wishPageService from '../services/wishPage.service'
 import catchAsyncError from '../utils/catchAsyncError'
 import { logPublicSectionMedia } from '../utils/logPublicSectionMedia'
 import { parseListQuery } from '../utils/pagination'
@@ -50,6 +51,12 @@ const getPostTypes = catchAsyncError(async (req, res) => {
 const getSettings = catchAsyncError(async (req, res) => {
   const data = await publicCardService.getProfileSettings(param(req.params.id))
   res.setHeader('Cache-Control', 'no-store')
+  sendPublicResponse(res, { success: true, data })
+})
+
+/** The lead's wish page: message plus video, audio, recordings, images and files. */
+const getWish = catchAsyncError(async (req, res) => {
+  const data = await wishPageService.getPublicWish(param(req.params.token))
   sendPublicResponse(res, { success: true, data })
 })
 
@@ -368,6 +375,7 @@ const publicController = {
   getPostTypes,
   getSettings,
   getProfileAnnouncement,
+  getWish,
   dismissProfileAnnouncement,
   getProfileTeamNotice,
   dismissProfileTeamNotice,

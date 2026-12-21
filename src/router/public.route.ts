@@ -32,6 +32,7 @@ router.get('/v/:slug/bootstrap', publicController.getBootstrap)
 router.get('/v/:slug/redirect', publicController.getSlugRedirect)
 router.get('/cards/:slug/bootstrap', publicController.getBootstrap)
 router.get('/post-types', publicController.getPostTypes)
+router.get('/wishes/:token', publicController.getWish)
 router.get('/profiles/:id/settings', publicController.getSettings)
 router.get('/profiles/:id/announcement', publicController.getProfileAnnouncement)
 router.post(

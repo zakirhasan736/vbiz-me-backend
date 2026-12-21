@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const reminderService = readFileSync(join(here, '../services/crmReminder.service.ts'), 'utf8')
+const wishEmail = readFileSync(join(here, '../utils/wishEmail.ts'), 'utf8')
 const meetingService = readFileSync(join(here, '../services/meeting.service.ts'), 'utf8')
 
 describe('CRM Wish & Outreach event reminders', () => {
@@ -16,8 +17,8 @@ describe('CRM Wish & Outreach event reminders', () => {
   })
 
   it('includes wish description in email, inbox, and push payloads', () => {
-    assert.match(reminderService, /description\?: string \| null/)
-    assert.match(reminderService, /<strong>Message<\/strong>/)
+    assert.match(wishEmail, /description\?: string \| null/)
+    assert.match(wishEmail, /<strong>Message<\/strong>/)
     assert.match(reminderService, /wishLeadPush/)
     assert.match(reminderService, /wishOwnerDeliveredPush/)
     assert.match(reminderService, /truncateForPush\(description/)

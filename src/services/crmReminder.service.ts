@@ -6,6 +6,8 @@ import { prisma } from '../utils/prisma'
 import { collectProfileNotificationEmails } from '../utils/profileNotificationEmails'
 import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
 import { noteOwnerPush, scheduleOwnerPush, wishLeadPush, wishOwnerDeliveredPush } from '../utils/pushRecipientCopy'
+import { crmEventEmailHtml, wishMediaSummary } from '../utils/wishEmail'
+import { wishFileKind, wishPageUrl } from '../utils/wishLink'
 import announcementService from './announcement.service'
 import crmEventService from './crmEvent.service'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
@@ -108,60 +110,6 @@ function fitWishSms(input: { topic: string; cardName: string; detail: string; ur
     detail = next
   }
   return { detail, cardUrl: linkBlock }
-}
-
-function attachmentActionLabel(file: { fileName: string; resourceType?: string | null; mimeType?: string | null }) {
-  const kind = `${file.resourceType || ''} ${file.mimeType || ''} ${file.fileName || ''}`.toLowerCase()
-  if (kind.includes('audio')) return 'Play audio'
-  if (kind.includes('video')) return 'Play video'
-  if (kind.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg|heic)$/i.test(file.fileName || '')) return 'View image'
-  return 'Open file'
-}
-
-function crmEventEmailHtml(input: {
-  recipientName: string
-  type: string
-  host: string
-  date: string
-  time: string
-  description?: string | null
-  attachments: { url: string; fileName: string; resourceType?: string | null; mimeType?: string | null }[]
-}) {
-  const description = input.description?.trim()
-  const descriptionBlock = description
-    ? [
-        '<p style="margin:16px 0 8px"><strong>Message</strong></p>',
-        `<p style="margin:0;white-space:pre-wrap">${escapeHtml(description)}</p>`,
-      ].join('')
-    : ''
-
-  const attachmentBlock = input.attachments.length
-    ? [
-        '<p style="margin:16px 0 8px"><strong>Attachments</strong></p>',
-        '<ul style="padding-left:18px;margin:0">',
-        ...input.attachments.map((file) => {
-          const action = attachmentActionLabel(file)
-          return `<li style="margin:4px 0"><a href="${escapeHtml(file.url)}" target="_blank" rel="noopener noreferrer" style="color:#be123c;text-decoration:none">${escapeHtml(action)}</a> <span style="color:#64748b;font-size:12px">(${escapeHtml(file.fileName)})</span></li>`
-        }),
-        '</ul>',
-      ].join('')
-    : ''
-
-  return [
-    '<div style="margin:0 auto;max-width:640px;font-family:Arial,sans-serif;color:#172033;line-height:1.6">',
-    `<p>Hello ${escapeHtml(input.recipientName)},</p>`,
-    `<p>You have a scheduled CRM event from vBiz Me.</p>`,
-    '<div style="margin:20px 0;padding:16px 20px;border:1px solid #ffe4e6;border-radius:12px;background:#fff1f2">',
-    `<p style="margin:0 0 8px"><strong>${escapeHtml(input.type)}</strong></p>`,
-    `<p style="margin:0 0 4px">For: ${escapeHtml(input.host)}</p>`,
-    `<p style="margin:0 0 4px">Date: ${escapeHtml(input.date)}</p>`,
-    `<p style="margin:0${description || input.attachments.length ? ' 0 4px' : ''}">Time: ${escapeHtml(input.time)}</p>`,
-    descriptionBlock,
-    attachmentBlock,
-    '</div>',
-    '<p style="margin-top:24px">Regards,<br><strong>vBiz.me Team</strong></p>',
-    '</div>',
-  ].join('')
 }
 
 async function resolveProfileEmails(profileId: string | null | undefined): Promise<{
@@ -513,16 +461,16 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
   })
   const confirmBody = `${ownerWishPush.body}${attachmentSummary}`
 
-  // Selected leads: email + SMS with a browser link per file (never MMS — cheaper SMS rate).
-  const mediaUrls = attachments.map((row) => row.url.trim()).filter((url) => /^https?:\/\//i.test(url))
-  const firstMediaUrl = mediaUrls[0] || ''
+  // Leads get one link to their wish page, which plays every video, audio and recording and shows
+  // photos and files. Raw storage links were long (cut off in texts), filtered by carriers, and
+  // recorded .webm files would not open on many phones.
+  const wishLink = wishPageUrl(event.id)
+  const mediaSummary = wishMediaSummary(attachments)
+  const firstImage =
+    attachments.find((file) => wishFileKind(file) === 'image' && /^https:\/\//i.test(file.url))?.url || undefined
   const wishCard = event.profileId
     ? await prisma.profile.findUnique({ where: { id: event.profileId }, select: { slug: true, name: true } })
     : null
-  const wishCardUrl = wishCard?.slug
-    ? `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}/vCard/${encodeURIComponent(wishCard.slug)}`
-    : `${(config.FRONTEND_URL || 'https://vbiz.me').replace(/\/$/, '')}`
-  const leadWishLink = firstMediaUrl || wishCardUrl
 
   for (const lead of leads) {
     const email = lead.email?.trim().toLowerCase() || ''
@@ -544,12 +492,14 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
       time: event.time,
       description,
       attachments,
+      wishUrl: wishLink,
     })
     const wishSms = fitWishSms({
       topic: 'Wish',
       cardName: wishCard?.name || event.host || 'vBiz card',
-      detail: description || leadPush.body,
-      urls: mediaUrls.length ? mediaUrls : [leadWishLink],
+      // What's inside goes first so it survives shortening.
+      detail: [mediaSummary, description || leadPush.body].filter(Boolean).join(' '),
+      urls: [wishLink],
     })
     void exactOwnerNotifyService
       .notifyVisitorChannels({
@@ -557,8 +507,9 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         phone: lead.phone,
         title: leadPush.title,
         // Link goes in the push URL, not the text (a link in the body helps trip Chrome's spam check).
-        body: leadPush.body,
-        pushUrl: leadWishLink,
+        body: mediaSummary ? `${leadPush.body} ${mediaSummary}`.trim() : leadPush.body,
+        pushUrl: wishLink,
+        pushImage: firstImage,
         emailHtml: html,
         smsTopic: 'Wish',
         smsDetail: wishSms.detail,

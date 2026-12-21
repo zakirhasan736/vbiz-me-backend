@@ -477,6 +477,8 @@ export async function notifyVisitorChannels(opts: {
   cardUrl?: string
   /** Destination opened from recipient Web Push (usually the source public card). */
   pushUrl?: string
+  /** Big picture on Android/Windows (e.g. the wish's first photo). */
+  pushImage?: string
   pushType?: string
   /**
    * When true, push to devices on cards the recipient directly owns (owner audience).
@@ -512,6 +514,7 @@ export async function notifyVisitorChannels(opts: {
           body: opts.body,
           type: opts.pushType || 'meeting_alert',
           ...(opts.pushUrl ? { url: opts.pushUrl } : {}),
+          ...(opts.pushImage ? { image: opts.pushImage } : {}),
         },
         { audience: 'owners', allowPrivate: true }
       )

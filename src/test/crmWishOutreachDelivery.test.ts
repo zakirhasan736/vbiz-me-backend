@@ -47,7 +47,7 @@ describe('CRM Wish & Outreach delivery timing', () => {
     assert.match(reminderService, /notifyExactCardOwnerInbox/)
     assert.match(reminderService, /smsTopic:\s*'Wish'/)
     assert.match(reminderService, /notifyVisitorChannels/)
-    assert.match(reminderService, /leadWishLink/)
+    assert.match(reminderService, /wishLink/)
     assert.match(reminderService, /recipientLeadIds/)
   })
 
@@ -87,9 +87,8 @@ describe('CRM Wish & Outreach exact-time and send-now delivery', () => {
     assert.match(wishScheduler, /ARM_WINDOW_MS = 2 \* 60_000/)
     assert.match(wishScheduler, /SWEEP_EVERY_MS = 30_000/)
     assert.match(wishScheduler, /async function waitUntil/)
-    assert.match(reminderService, /Play audio/)
-    assert.match(reminderService, /Play video/)
-    assert.match(reminderService, /View image/)
+    // Email buttons and players moved to utils/wishEmail.ts (covered by wishMediaDelivery.test.ts).
+    assert.match(reminderService, /crmEventEmailHtml\(/)
     assert.match(reminderService, /fitWishSms/)
     assert.match(serverSource, /startCrmWishScheduler\(\)/)
   })
