@@ -7,7 +7,9 @@ import {
   type CrmActor,
 } from '../utils/crmScope'
 import { prisma } from '../utils/prisma'
+import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
 import { LEAD_NOTE_KINDS, type LeadNoteKind } from '../zodValidation/leadNote.zod'
+import exactOwnerNotifyService from './exactOwnerNotify.service'
 
 export type LeadNoteRow = {
   id: string
@@ -111,7 +113,7 @@ export async function createLeadNote(
   leadId: string,
   rawBody: Record<string, unknown>
 ) {
-  await assertLeadInScope(actor, access, leadId)
+  const lead = await assertLeadInScope(actor, access, leadId)
   const body = stripClientOwnershipClaims(rawBody)
 
   const kindRaw = typeof body.kind === 'string' ? body.kind : ''
@@ -147,7 +149,40 @@ export async function createLeadNote(
   }
 
   const row = await prisma.leadNote.create({ data, include })
+  void notifyOwnerOfLeadNote(actor, lead.profileId, leadId, row.id, row.createdBy).catch(() => undefined)
   return mapRow(row)
+}
+
+/**
+ * A note added on a lead by someone else (company owner, staff, teammate) alerts the card's direct
+ * owner: push (Backoffice app or browser) + email + bell. The owner's own notes alert no one.
+ */
+async function notifyOwnerOfLeadNote(
+  actor: CrmActor,
+  profileId: string | null,
+  leadId: string,
+  noteId: string,
+  author: { id: string; name: string | null; email: string }
+) {
+  if (!profileId || (await exactOwnerNotifyService.actedByDirectOwner(profileId, actor.id))) return
+  const lead = await prisma.guestUserData.findUnique({ where: { id: leadId }, select: { fullName: true } })
+  const leadName = lead?.fullName?.trim().slice(0, 40) || 'a lead'
+  const authorName = author.name?.trim().slice(0, 40) || 'Your team'
+  const title = `New note on ${leadName}`.slice(0, 80)
+  const body = `${authorName} added a note on ${leadName} in your CRM. Open vBiz Me to read it.`
+  const href = buildOwnerBackofficePath('leads')
+  await exactOwnerNotifyService.notifyExactCardOwnerInbox({
+    actor: { id: author.id, email: author.email, name: author.name },
+    profileId,
+    title,
+    body,
+    category: 'note',
+    topic: 'crm',
+    href,
+    eventKey: `lead_note:${noteId}`,
+    sendEmail: true,
+    push: { title, body, type: 'meeting_alert', url: href },
+  })
 }
 
 export async function updateLeadNote(
