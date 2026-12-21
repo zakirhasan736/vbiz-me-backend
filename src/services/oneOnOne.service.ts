@@ -696,10 +696,11 @@ const createPublicRequest = async (input: CreatePublicRequestInput) => {
   notifyCardPush(
     profile.id,
     {
-      title: `New 1-on-1 request from ${guestName}`,
-      body: `${guestName} requested a 1-on-1 through ${stakeholders.cardName}.${guestEmail ? ` Email: ${guestEmail}.` : ''}${
-        guestPhone ? ` Phone: ${guestPhone}.` : ''
-      }${messageLine ? ` Message: “${messageLine.slice(0, 120)}”` : ' Open 1-on-1 Requests to respond.'}`,
+      // Keep the lock-screen copy short and plain. Chrome on Android runs an on-device spam
+      // check on title + body; a stranger's free-text message plus email/phone reads like a
+      // scam and got flagged "Possible spam". Full details stay in the inbox, email and back office.
+      title: `New 1-on-1 request · ${stakeholders.cardName}`.slice(0, 80),
+      body: `${guestName.slice(0, 40)} would like to meet with you. Open vBiz Me to see the request and reply.`,
     },
     stakeholders.slug
   )

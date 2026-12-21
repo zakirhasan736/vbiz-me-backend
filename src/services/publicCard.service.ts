@@ -2822,8 +2822,10 @@ const saveNote = async (profileId: string, content: string, options: PublicNoteO
         ...(notePreview ? [{ label: 'Note', value: notePreview }] : []),
       ],
       push: {
-        title: `Note from ${authorLabel}`,
-        body: notePreview ? `${authorLabel}: “${notePreview}”` : `${authorLabel} left a note on your public card.`,
+        // Plain copy only: the visitor's own text on the lock screen trips Chrome Android's
+        // on-device spam check. The note itself is in Lead Notes and the email.
+        title: 'New note on your vBiz Me card',
+        body: `${authorLabel.slice(0, 40)} left you a note. Open vBiz Me to read it.`,
         type: 'save_contact',
         url: buildOwnerBackofficePath('contact_notes'),
       },
