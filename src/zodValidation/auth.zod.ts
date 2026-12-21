@@ -98,6 +98,12 @@ const persistTours = z.object({
   keys: z.array(z.enum(['dashboard', 'create_card'])).min(1),
 })
 
+/** Card-owner alert switches; send only the ones that change. */
+const alertPreferences = z
+  .object({ email: z.boolean().optional(), sms: z.boolean().optional(), push: z.boolean().optional() })
+  .strict()
+  .refine((v) => Object.keys(v).length > 0, 'Send at least one of email, sms, push')
+
 const AuthZodSchema = {
   register,
   login,
@@ -113,6 +119,7 @@ const AuthZodSchema = {
   verifyPasswordSetup,
   resendPasswordSetup,
   persistTours,
+  alertPreferences,
 }
 
 export { strongPassword }

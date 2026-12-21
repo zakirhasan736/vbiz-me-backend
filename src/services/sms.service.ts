@@ -5,6 +5,7 @@ import { prisma } from '../utils/prisma'
 import { excludedCorporateOwnerId, ownerDeviceCardWhere } from '../utils/pushAudience'
 import { buildVbizSms, toE164, type SmsTopic } from '../utils/smsMessage'
 import { recordNotificationDeliveryAttempt } from './notificationDeliveryAudit.service'
+import { ownerChannelOnForProfile } from './ownerAlertPrefs.service'
 import smsQuotaService from './smsQuota.service'
 
 type SendResult = { sent: boolean; reason?: string }
@@ -134,6 +135,11 @@ const notifyProfilePhone = async (
   options?: { linkUrl?: string | null; eventKey?: string | null }
 ): Promise<SendResult> => {
   const eventKey = options?.eventKey?.trim() || `owner_sms:${profileId}:${topic}:${Date.now()}`
+  // Owner switched text alerts off in Settings → Notifications: no text, no quota used.
+  if (!(await ownerChannelOnForProfile(profileId, 'sms'))) {
+    await auditSkippedOwnerSms({ eventKey, profileId, topic, error: 'owner_turned_off_texts' })
+    return { sent: false, reason: 'owner_turned_off_texts' }
+  }
   const profile = await prisma.profile.findUnique({
     where: { id: profileId },
     select: phoneSelect,

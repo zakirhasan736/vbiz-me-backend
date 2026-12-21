@@ -27,6 +27,7 @@ import {
   type PushSubscriberKind,
 } from '../utils/pushAudience'
 import { fallbackPushBody, fallbackPushTitle } from '../utils/pushRecipientCopy'
+import { ownerChannelOnForProfile } from './ownerAlertPrefs.service'
 
 export type PushPreferenceKey =
   | 'service_updates'
@@ -714,6 +715,15 @@ const sendToProfile = async (
   }
 
   const deliveryAudience = options?.audience || defaultPushDeliveryAudience(partial.type)
+  // Owner switched push alerts off (Settings → Notifications). The test alert still goes out so the
+  // owner can check a device; customers' (followers') alerts are not affected.
+  if (
+    deliveryAudience === 'owners' &&
+    partial.type !== 'owner_test' &&
+    !(await ownerChannelOnForProfile(profileId, 'push'))
+  ) {
+    return { sent: 0, skipped: true as const }
+  }
   const allowPrivate = options?.allowPrivate || deliveryAudience === 'owners' || skipsPublicProfileGate(partial.type)
   const payload = await buildProfilePayload(profileId, partial, { allowPrivate })
   if (!payload) return { sent: 0, skipped: true as const }

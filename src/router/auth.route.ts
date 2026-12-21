@@ -66,6 +66,13 @@ router.patch(
   validSchema(AuthZodSchema.persistTours),
   authController.persistTours
 )
+router.get('/alert-preferences', authMiddleware.isAuthenticateUser, authController.alertPreferences)
+router.patch(
+  '/alert-preferences',
+  authMiddleware.isAuthenticateUser,
+  validSchema(AuthZodSchema.alertPreferences),
+  authController.updateAlertPreferences
+)
 router.get('/author', authMiddleware.isAuthenticateUser, authController.author)
 router.post('/logout', authController.logout)
 router.post('/refresh-token', authMiddleware.requireRefreshSession, authController.refreshToken)

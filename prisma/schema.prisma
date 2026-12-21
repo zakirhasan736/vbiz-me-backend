@@ -48,6 +48,11 @@ model User {
   staffRole         String?
   allowedModules    String[]      @default([])
   completedTours    String[]      @default([])
+  /// Card-owner alert switches (Backoffice → Settings → Notifications). Off = that channel stops
+  /// for owner alerts only; sign-in codes, password and billing emails are never affected.
+  alertEmail        Boolean       @default(true)
+  alertSms          Boolean       @default(true)
+  alertPush         Boolean       @default(true)
   otpCode           Int?
   otpCoolDown       DateTime?
   otpExpiresAt      DateTime?

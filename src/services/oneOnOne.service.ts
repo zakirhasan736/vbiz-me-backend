@@ -21,6 +21,7 @@ import type {
 } from '../zodValidation/oneOnOne.zod'
 import calendarIntegrationService from './calendarIntegration.service'
 import { cardEmailBranding } from './cardEmailBranding.service'
+import { withOwnerEmailAlertsOn } from './ownerAlertPrefs.service'
 import pushService from './push.service'
 import smsService from './sms.service'
 
@@ -467,7 +468,9 @@ async function sendEmailsSafe(
 ) {
   // vBiz Me logo + the card's photo and name; guest emails come from "<card> via vBiz Me".
   const card = await cardEmailBranding(brand?.profileId)
-  for (const email of [...new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))]) {
+  const unique = [...new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))]
+  // Owner emails respect the owner's email switch; guest emails always go.
+  for (const email of brand?.toGuest ? unique : await withOwnerEmailAlertsOn(unique)) {
     void authUtils
       .sendEmail({ receiverMail: email, subject, html, card, onBehalfOfCard: Boolean(brand?.toGuest) })
       .catch((err) => logger.error(`${context} email failed`, { err, email }))
