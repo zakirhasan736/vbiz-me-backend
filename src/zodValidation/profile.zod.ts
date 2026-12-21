@@ -28,7 +28,8 @@ const smsQuotaQuery = z.object({
 })
 
 const listProfilesQuery = z.object({
-  scope: z.enum(['created']).optional(),
+  /** created = cards I created; owned = only cards I directly own (also for admins). */
+  scope: z.enum(['created', 'owned']).optional(),
   q: z.string().trim().max(200).optional(),
   status: z.enum(['all', 'active', 'inactive', 'paused', 'suspended', 'draft']).optional().default('all'),
   sortBy: z.enum(['createdAt', 'updatedAt', 'name', 'viewCount']).default('updatedAt'),
