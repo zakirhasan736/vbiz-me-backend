@@ -995,7 +995,12 @@ const absolutizeListProfile = (profile: ListProfileRow): ListProfileRow => {
   return { ...profile, avatar, settings, attachments }
 }
 
-export type ProfileListScope = 'created' | undefined
+/**
+ * - created: cards the user (or admin team) created.
+ * - owned: only cards the user directly owns (personal card or company card), even for admins,
+ *   who otherwise list every card. Used to name/brand the back-office app after its owner.
+ */
+export type ProfileListScope = 'created' | 'owned' | undefined
 
 export type ListProfilesFilters = {
   scope?: ProfileListScope
@@ -1053,6 +1058,7 @@ const resolveOwnershipWhere = async (
   scope?: ProfileListScope
 ): Promise<Prisma.ProfileWhereInput> => {
   if (scope === 'created') return resolveCreatedScopeWhere(userId, role)
+  if (scope === 'owned') return { OR: [{ userId }, { companyUserId: userId }] }
   if (isAdminRole(role) || isStaff(role)) return {}
   return { OR: [{ userId }, { companyUserId: userId }] }
 }
