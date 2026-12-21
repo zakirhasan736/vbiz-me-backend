@@ -10,6 +10,7 @@ import config from '../configs/config'
 import { toApiRole } from '../constants/userRole'
 import AppError from '../error/AppError'
 import { IAuthUser } from '../interfaces/auth.interface'
+import { brandEmailHtml, EMAIL_LOGO_CID, emailFromName, type EmailCardBranding } from './emailBranding'
 import quicker from './quicker'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -255,7 +256,6 @@ const isUserAccessible = (user: {
   return status === 'ACTIVE' || status === 'PAUSED' || status === 'SUSPENDED'
 }
 
-const EMAIL_LOGO_CID = 'vbiz-logo'
 const EMAIL_LOGO_PATH = join(__dirname, '../assets/email/logo-vbizme.png')
 
 const readTemplate = (templateName: string): string => {
@@ -280,6 +280,15 @@ const sendEmail = async (data: {
   receiverMail: string
   subject: string
   attachments?: { filename?: string; path?: string; cid?: string }[]
+  /** Card this email is about: its name + photo appear under the vBiz Me logo. */
+  card?: EmailCardBranding
+  /**
+   * Sent to a customer on behalf of the card (wishes, replies, 1-on-1 updates): the sender reads
+   * "<card name> via vBiz Me". Owner alerts keep plain "vBiz Me".
+   */
+  onBehalfOfCard?: boolean
+  /** Replies go here (e.g. the card owner) instead of the vBiz Me mailbox. */
+  replyTo?: string | null
 }) => {
   if (!config.ZOHO_EMAIL_USER || !config.ZOHO_EMAIL_PASSWORD) {
     throw new Error('ZOHO_EMAIL_USER and ZOHO_EMAIL_PASSWORD must be configured to send email')
@@ -298,18 +307,24 @@ const sendEmail = async (data: {
     requireTLS: !config.MAIL_SMTP.SECURE,
   })
 
+  const html = brandEmailHtml(data.html, data.card)
   const attachments = [...(data.attachments ?? [])]
-  const needsBrandLogo =
-    data.html.includes(`cid:${EMAIL_LOGO_CID}`) && !attachments.some((a) => a.cid === EMAIL_LOGO_CID)
+  const needsBrandLogo = html.includes(`cid:${EMAIL_LOGO_CID}`) && !attachments.some((a) => a.cid === EMAIL_LOGO_CID)
   if (needsBrandLogo) {
     attachments.push(brandLogoAttachment())
   }
 
+  const replyTo = data.replyTo?.trim()
   return transporter.sendMail({
-    from: config.ZOHO_EMAIL_USER,
+    // Recipients see "vBiz Me" (or "<card> via vBiz Me"), not the bare Zoho mailbox.
+    from: {
+      name: data.onBehalfOfCard ? emailFromName(config.MAIL_FROM_NAME, data.card?.cardName) : config.MAIL_FROM_NAME,
+      address: config.MAIL_FROM_ADDRESS || config.ZOHO_EMAIL_USER,
+    },
+    ...(replyTo ? { replyTo } : {}),
     to: data.receiverMail,
     subject: data.subject,
-    html: data.html,
+    html,
     attachments: attachments.length ? attachments : undefined,
   })
 }

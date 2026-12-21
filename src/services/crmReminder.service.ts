@@ -564,6 +564,7 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         smsTopic: 'Wish',
         smsDetail: wishSms.detail,
         cardName: wishCard?.name || event.host || 'vBiz card',
+        cardProfileId: event.profileId,
         cardUrl: wishSms.cardUrl,
         pushType: 'meeting_alert',
         allowPush: true,

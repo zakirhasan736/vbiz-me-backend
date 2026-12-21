@@ -4160,6 +4160,8 @@ const patchContact = async (
         }</div>`,
         pushUrl: cardUrl || undefined,
         pushType: 'contact_updates',
+        cardName,
+        cardProfileId: row.profile?.id,
         // Matrix §10.B — requesting guest gets push when subscribed (own devices only).
         allowPush: true,
       })

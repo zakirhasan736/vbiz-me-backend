@@ -20,6 +20,7 @@ import type {
   ScheduleMeetingInput,
 } from '../zodValidation/oneOnOne.zod'
 import calendarIntegrationService from './calendarIntegration.service'
+import { cardEmailBranding } from './cardEmailBranding.service'
 import pushService from './push.service'
 import smsService from './sms.service'
 
@@ -457,10 +458,18 @@ function notifyCardPush(
   )
 }
 
-async function sendEmailsSafe(emails: string[], subject: string, html: string, context: string) {
+async function sendEmailsSafe(
+  emails: string[],
+  subject: string,
+  html: string,
+  context: string,
+  brand?: { profileId?: string | null; toGuest?: boolean }
+) {
+  // vBiz Me logo + the card's photo and name; guest emails come from "<card> via vBiz Me".
+  const card = await cardEmailBranding(brand?.profileId)
   for (const email of [...new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))]) {
     void authUtils
-      .sendEmail({ receiverMail: email, subject, html })
+      .sendEmail({ receiverMail: email, subject, html, card, onBehalfOfCard: Boolean(brand?.toGuest) })
       .catch((err) => logger.error(`${context} email failed`, { err, email }))
   }
 }
@@ -584,7 +593,8 @@ async function notifyGuestMeetingChange(opts: {
         : {}),
       footer: 'You are receiving this because you requested a 1-on-1.',
     }),
-    rescheduled ? '1-on-1 reschedule guest' : '1-on-1 cancel guest'
+    rescheduled ? '1-on-1 reschedule guest' : '1-on-1 cancel guest',
+    { profileId: opts.request.profileId, toGuest: true }
   )
   smsService.notifyGuestPhone({
     to: opts.request.guestPhone,
@@ -683,7 +693,9 @@ const createPublicRequest = async (input: CreatePublicRequestInput) => {
   })
 
   // A requested → only card owner B (phone/email/push/inbox). Not admin.
-  await sendEmailsSafe(stakeholders.emails, `New 1-on-1 request from ${guestName}`, emailHtml, '1-on-1 request owner')
+  await sendEmailsSafe(stakeholders.emails, `New 1-on-1 request from ${guestName}`, emailHtml, '1-on-1 request owner', {
+    profileId: profile.id,
+  })
   void smsService.notifyProfilePhone(
     profile.id,
     '1-on-1',
@@ -855,7 +867,8 @@ const scheduleMeetingFromRequest = async (actor: Actor, input: ScheduleMeetingIn
       ctaUrl: pickUrl,
       footer: 'After you confirm, the meeting is created automatically — no further action needed.',
     }),
-    '1-on-1 propose guest'
+    '1-on-1 propose guest',
+    { profileId: request.profileId, toGuest: true }
   )
   // B replied with times → only guest A (not admin, not other cards). Outside owner SMS quota.
   smsService.notifyGuestPhone({
@@ -1000,7 +1013,8 @@ const confirmGuestSlot = async (requestId: string, input: ConfirmGuestSlotInput)
       ctaUrl: joinUrl,
       footer: 'You do not need a Zoho account to join. Keep this email for your records.',
     }),
-    '1-on-1 confirm guest'
+    '1-on-1 confirm guest',
+    { profileId: request.profileId, toGuest: true }
   )
 
   const stakeholders = await resolveCardStakeholderEmails(profile.id)
@@ -1031,7 +1045,8 @@ const confirmGuestSlot = async (requestId: string, input: ConfirmGuestSlotInput)
       ctaUrl: calendar.meetLink,
       footer: 'Sent to the card owner.',
     }),
-    '1-on-1 confirm stakeholders'
+    '1-on-1 confirm stakeholders',
+    { profileId: request.profileId }
   )
   // A confirmed → only card owner B.
   void smsService.notifyProfilePhone(
