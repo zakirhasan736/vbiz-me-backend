@@ -20,7 +20,12 @@ import { readAboutMeFeaturedMediaUrl, readAboutMeMediaFocusY } from '../utils/ab
 import { PUBLIC_ATTACHMENT_KIND_ALIASES, sameMediaUrl, scoreAttachmentTypeName } from '../utils/attachmentTypeMatch'
 import { publicReadableWhere, publicVisibleWhere, slugEquals } from '../utils/cardStatus'
 import { isCorporateEditUnlockedCard } from '../utils/corporateSiblingSync'
-import { CRM_LEAD_ORIGIN_GUEST, crmLeadDisplayName, isQualifiedCrmLead } from '../utils/crmLeadOrigin'
+import {
+  CRM_LEAD_ORIGIN_GUEST,
+  crmLeadDisplayName,
+  isQualifiedCrmLead,
+  isRealGuestFullName,
+} from '../utils/crmLeadOrigin'
 import { fillMissingGalleryMedia, galleryHasMedia, listGalleriesForProfile } from '../utils/galleryMedia'
 import { enrichGuestSaveMeta, mergeGuestSaveMeta } from '../utils/guestSaveMeta'
 import { resolveLiveAgentGreetingHostName } from '../utils/liveAgentGreeting'
@@ -52,6 +57,7 @@ import {
 } from '../utils/returningSavedGuest'
 import { buildSaveContactFields } from '../utils/saveContactPayload'
 import { collectSaveContactPhotoCandidates, resolveSaveContactPhotoUrls } from '../utils/saveContactPhoto'
+import { savedContactPush } from '../utils/savedContactPush'
 import { resolveProfileSharePreviewImageUrl, SHARE_PREVIEW_IMAGE_SETTING_KEY } from '../utils/sharePreviewImage'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import profileService from './profile.service'
@@ -2597,10 +2603,9 @@ const saveGuestUser = async (
             ...(updated.phone?.trim() ? [{ label: 'Phone', value: updated.phone.trim() }] : []),
           ],
           push: {
-            title: `${displayName} became a lead`,
-            body: `${displayName} is now a CRM lead from ${cardName}.${updated.email ? ` Email: ${updated.email}.` : ''}${
-              updated.phone ? ` Phone: ${updated.phone}.` : ''
-            }`,
+            // Plain lock-screen copy (no email/phone): details are in CRM Leads and the email.
+            title: `${displayName} became a lead`.slice(0, 80),
+            body: `${displayName} shared their contact details through ${cardName}. Open vBiz Me to follow up.`,
             type: 'save_contact',
             url: buildOwnerBackofficePath('leads'),
           },
@@ -2684,16 +2689,13 @@ const saveGuestUser = async (
         ...(email?.trim() ? [{ label: 'Email', value: email.trim() }] : []),
         ...(phone?.trim() ? [{ label: 'Phone', value: phone.trim() }] : []),
       ],
-      push: {
-        title: qualifiedLead ? `New CRM lead: ${displayName}` : `New contact activity on ${cardName}`,
-        body: qualifiedLead
-          ? `${displayName} shared contact details through ${cardName}.${email ? ` Email: ${email}.` : ''}${
-              phone ? ` Phone: ${phone}.` : ''
-            }`
-          : `${displayName} interacted with ${cardName} without providing an email address or phone number.`,
-        type: 'save_contact',
+      push: savedContactPush({
+        qualifiedLead,
+        named: isRealGuestFullName(guestFields.fullName || ''),
+        displayName,
+        cardName,
         url: ownerArea,
-      },
+      }),
     })
     .catch((error) => logger.error('Owner contact-save inbox notify failed', { profileId: profile.id, error }))
 
@@ -2845,6 +2847,11 @@ const listNotes = async (profileId: string, visitorId: string) => {
   return notes.filter((note) => publicNoteMeta(note.meta).visitorId === visitorId).map(mapPublicNote)
 }
 
+/** Give a parallel Save Contact form submit time to land before the download alert decides. */
+const ANON_DOWNLOAD_NOTIFY_DELAY_MS = 4000
+/** A form save by the same visitor this recently means the owner was already alerted. */
+const RECENT_FORM_SAVE_WINDOW_MS = 10 * 60 * 1000
+
 const saveContactCard = async (
   profileId: string,
   requestMeta?: { ip?: string; userAgent?: string },
@@ -2882,9 +2889,27 @@ const saveContactCard = async (
   )
   // Anonymous VCF download = unqualified contact-save activity (matrix §2.B / §18):
   // push + card back-office only — no email, no lead SMS, no CRM lead.
+  //
+  // The Save Contact popup sends the form (POST /save-guest-user, which already alerts the owner
+  // with the visitor's name) and then downloads the file through here. Alerting again sent the owner
+  // two pushes per save ("Jane saved your contact" + "An anonymous visitor downloaded..."). Wait a
+  // moment so a form save running in parallel lands, then skip when this visitor already has one.
   const cardLabel = profile.name?.trim() || profile.companyName?.trim() || 'your card'
-  void exactOwnerNotifyService
-    .notifyExactCardOwnerInbox({
+  const visitorKey = guestId?.trim().slice(0, 128) || ''
+  void (async () => {
+    if (visitorKey) {
+      await new Promise((resolve) => setTimeout(resolve, ANON_DOWNLOAD_NOTIFY_DELAY_MS))
+      const recentFormSave = await prisma.guestUserData.findFirst({
+        where: {
+          profileId: profile.id,
+          meta: { path: ['guestId'], equals: visitorKey },
+          updatedAt: { gte: new Date(Date.now() - RECENT_FORM_SAVE_WINDOW_MS) },
+        },
+        select: { id: true },
+      })
+      if (recentFormSave) return
+    }
+    await exactOwnerNotifyService.notifyExactCardOwnerInbox({
       profileId: profile.id,
       title: `Contact details downloaded from ${cardLabel}`,
       body: `An anonymous visitor downloaded the contact details from ${cardLabel}. No email address or phone number was provided, so this activity stays in Contact Saves.`,
@@ -2892,14 +2917,15 @@ const saveContactCard = async (
       topic: 'card',
       href: buildOwnerBackofficePath('contacts'),
       sendEmail: false,
-      push: {
-        title: `New contact activity on ${cardLabel}`,
-        body: `An anonymous visitor downloaded contact details from ${cardLabel}. No contact information was provided.`,
-        type: 'save_contact',
+      push: savedContactPush({
+        qualifiedLead: false,
+        named: false,
+        displayName: 'Someone',
+        cardName: cardLabel,
         url: buildOwnerBackofficePath('contacts'),
-      },
+      }),
     })
-    .catch((error) => logger.error('Owner VCF-save inbox notify failed', { profileId: profile.id, error }))
+  })().catch((error) => logger.error('Owner VCF-save inbox notify failed', { profileId: profile.id, error }))
   // Do not emit dashboard:kpi save — that KPI tracks guest form submissions (GuestUserData), not VCF downloads.
 
   const frontendBase = (config.FRONTEND_URL || '').replace(/\/$/, '')
