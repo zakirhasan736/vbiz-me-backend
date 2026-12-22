@@ -2486,6 +2486,11 @@ const saveGuestUser = async (
   }
 
   const submittedAt = new Date().toISOString()
+  // This browser's push endpoint (only if it allowed notifications): kept as a hash so Wish &
+  // Outreach can reach the saved contact by push too. The raw endpoint is never stored here.
+  const rawPushEndpoint = typeof clientMeta.pushEndpoint === 'string' ? clientMeta.pushEndpoint : null
+  delete clientMeta.pushEndpoint
+  const pushEndpointHash = await pushService.visitorEndpointHash(rawPushEndpoint)
   const guestId = typeof clientMeta.guestId === 'string' ? clientMeta.guestId.trim().slice(0, 128) : ''
   const enriched = enrichGuestSaveMeta(clientMeta, {
     ip: requestMeta?.ip || null,
@@ -2500,6 +2505,7 @@ const saveGuestUser = async (
   const metaBase = {
     ...enriched,
     ...(guestId ? { guestId } : {}),
+    ...(pushEndpointHash ? { pushEndpointHash } : {}),
     ...(deviceFingerprint ? { deviceFingerprint } : {}),
     // Stamp guest origin so dashboard/admin filters include this row (never CRM-external).
     crmOrigin: CRM_LEAD_ORIGIN_GUEST,
