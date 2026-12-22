@@ -55,6 +55,8 @@ const pushSubscribe = z
     browser: z.string().optional(),
     platform: z.string().optional(),
     preferences: pushPreferencesShape.optional(),
+    /** Visitor's guest id, to link this device to contacts they saved on the card. */
+    guest_id: z.string().trim().max(128).optional(),
   })
   .refine((data) => Boolean(data.profile_id || data.profile_slug || data.cardSlug), {
     message: 'profile_slug or profile_id is required',

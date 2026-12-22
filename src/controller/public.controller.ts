@@ -268,7 +268,8 @@ const appleWallet = catchAsyncError(async (req, res) => {
 const pushStatus = catchAsyncError(async (req, res) => {
   const data = await pushService.subscriptionStatus(
     param(req.params.slug),
-    req.query.endpoint ? String(req.query.endpoint) : undefined
+    req.query.endpoint ? String(req.query.endpoint) : undefined,
+    typeof req.query.guest_id === 'string' ? req.query.guest_id.slice(0, 128) : null
   )
   sendPublicResponse(res, { success: true, data })
 })
@@ -288,12 +289,15 @@ const pushSubscribe = catchAsyncError(async (req, res) => {
     browser?: string
     platform?: string
     preferences?: Parameters<typeof pushService.subscribe>[0]['preferences']
+    guest_id?: string
   }
   // Public card subscribe is always a follower (Allowed notifications — save-contact not required).
+  const { guest_id: guestId, ...rest } = body
   const data = await pushService.subscribe({
-    ...body,
+    ...rest,
     profile_slug: body.profile_slug || body.cardSlug,
     audience: 'follower',
+    guestId: guestId || null,
   })
   sendPublicResponse(res, { success: true, data })
 })

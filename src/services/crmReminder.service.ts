@@ -112,6 +112,13 @@ function fitWishSms(input: { topic: string; cardName: string; detail: string; ur
   return { detail, cardUrl: linkBlock }
 }
 
+/** Push endpoint hash saved with the contact (set when that browser allowed notifications). */
+export function wishLeadEndpointHash(meta: unknown): string | null {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null
+  const value = (meta as Record<string, unknown>).pushEndpointHash
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null
+}
+
 async function resolveProfileEmails(profileId: string | null | undefined): Promise<{
   emails: string[]
   displayName: string | null
@@ -432,7 +439,7 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
   const leads = leadIds.length
     ? await prisma.guestUserData.findMany({
         where: { id: { in: leadIds } },
-        select: { id: true, email: true, fullName: true, phone: true, profileId: true },
+        select: { id: true, email: true, fullName: true, phone: true, profileId: true, meta: true },
       })
     : event.guestUserData
       ? [
@@ -472,6 +479,8 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
     ? await prisma.profile.findUnique({ where: { id: event.profileId }, select: { slug: true, name: true } })
     : null
 
+  // One wish push per device, even when two leads were saved from the same phone.
+  const leadPushSeen = new Set<string>()
   for (const lead of leads) {
     const email = lead.email?.trim().toLowerCase() || ''
     const name = lead.fullName?.trim() || event.recipientName?.trim() || 'there'
@@ -520,6 +529,28 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         allowPush: true,
       })
       .catch((error) => logger.error('CRM wish lead notify failed', { error, leadId: lead.id, crmEventId: event.id }))
+
+    // Push to the saved contact's own phone/browser (the one that allowed notifications on the
+    // card), so they see the wish on the lock screen and in the notification bar right away.
+    const leadEndpointHash = wishLeadEndpointHash((lead as { meta?: unknown }).meta)
+    const leadCardId = lead.profileId || event.profileId
+    if (leadEndpointHash && leadCardId) {
+      void pushService
+        .sendToVisitorDevice({
+          endpointHash: leadEndpointHash,
+          profileId: leadCardId,
+          partial: {
+            title: leadPush.title,
+            body: mediaSummary ? `${leadPush.body} ${mediaSummary}`.trim() : leadPush.body,
+            // meeting_alert + an https link: the tap opens the wish page with the video/audio.
+            type: 'meeting_alert',
+            url: wishLink,
+            ...(firstImage ? { image: firstImage } : {}),
+          },
+          seenEndpoints: leadPushSeen,
+        })
+        .catch((error) => logger.error('CRM wish lead device push failed', { error, leadId: lead.id }))
+    }
   }
 
   // Card owner only: inbox + email + push (the text goes to the person the wish is for).

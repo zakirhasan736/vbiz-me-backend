@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import webpush from 'web-push'
-import type { PushNotificationPreference } from '../../generated/prisma/client'
+import type { Prisma, PushNotificationPreference } from '../../generated/prisma/client'
 import config from '../configs/config'
 import { buildFrontendPublicCardPath, normalizeFrontendPublicCardPath } from '../constants/frontendPublicCardPath'
 import { isStaffRole, toApiRole } from '../constants/userRole'
@@ -305,6 +305,32 @@ const webPushBody = (payload: PushPayload) => {
 const normalizeSubscriberKind = (value?: string | null): PushSubscriberKind =>
   value === 'owner' ? 'owner' : 'follower'
 
+/**
+ * A visitor who saved their contact and then allowed notifications (or the other way round):
+ * remember this device on their saved contacts for this card, so Wish & Outreach can push to them.
+ */
+const linkSavedContactsToDevice = async (profileId: string, guestId: string, endpointHash: string) => {
+  const id = guestId.trim().slice(0, 128)
+  if (!id) return 0
+  const rows = await prisma.guestUserData.findMany({
+    where: { profileId, meta: { path: ['guestId'], equals: id } },
+    select: { id: true, meta: true },
+    take: 20,
+  })
+  let linked = 0
+  for (const row of rows) {
+    const meta =
+      row.meta && typeof row.meta === 'object' && !Array.isArray(row.meta) ? (row.meta as Record<string, unknown>) : {}
+    if (meta.pushEndpointHash === endpointHash) continue
+    await prisma.guestUserData.update({
+      where: { id: row.id },
+      data: { meta: { ...meta, pushEndpointHash: endpointHash } as Prisma.InputJsonValue },
+    })
+    linked += 1
+  }
+  return linked
+}
+
 const subscribe = async (input: {
   profile_slug?: string
   profile_id?: string
@@ -317,6 +343,8 @@ const subscribe = async (input: {
   audience?: PushSubscriberKind | string
   /** When true, allow non-public cards (owner backoffice registration). */
   allowPrivate?: boolean
+  /** Public card visitor's guest id: links this device to contacts they saved on the card. */
+  guestId?: string | null
 }) => {
   if (!config.VAPID.PUBLIC_KEY || !config.VAPID.PRIVATE_KEY) {
     throw new AppError(503, 'Push notifications are not configured on the server (missing VAPID keys).')
@@ -401,6 +429,12 @@ const subscribe = async (input: {
     })
   }
 
+  if (normalizeSubscriberKind(sub.audience) === 'follower' && input.guestId?.trim()) {
+    await linkSavedContactsToDevice(profile.id, input.guestId, endpointHash).catch((error) =>
+      logger.warn('push: could not link saved contacts to device', error)
+    )
+  }
+
   return {
     id: sub.id,
     subscribed: true,
@@ -443,7 +477,7 @@ const wantsPublicCardUpdates = (sub: { audience: string | null; preferences: Pus
   return true
 }
 
-const subscriptionStatus = async (slug: string, endpoint?: string) => {
+const subscriptionStatus = async (slug: string, endpoint?: string, guestId?: string | null) => {
   const profile = await prisma.profile.findFirst({ where: { slug, isPublic: true } })
   if (!profile) throw new AppError(404, 'Profile not found')
   if (!endpoint) return { subscribed: false, preferences: null }
@@ -455,6 +489,13 @@ const subscriptionStatus = async (slug: string, endpoint?: string) => {
   })
 
   const following = Boolean(sub && wantsPublicCardUpdates(sub))
+  // Visitors who saved their contact and allowed notifications before devices were linked: link
+  // this phone to their saved contact on their next visit, so Wish & Outreach can push to it.
+  if (sub && following && guestId?.trim() && normalizeSubscriberKind(sub.audience) === 'follower') {
+    void linkSavedContactsToDevice(profile.id, guestId, endpointHash).catch((error) =>
+      logger.warn('push: link saved contact on status failed', error)
+    )
+  }
   return {
     subscribed: following,
     preferences: following && sub ? preferencesToSnake(sub.preferences) : null,
