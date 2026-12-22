@@ -2358,6 +2358,8 @@ const update = async (
   // Never keep scalar FKs on ProfileUpdateInput (gender/status/companyUser use connect).
   // Request bodies and AI payloads may echo companyUserId after single→corporate switches.
   const profileData = { ...raw } as Prisma.ProfileUpdateInput
+  // Public / Private listing switch (community lists + sitemap). Always a real boolean.
+  if ('isListed' in raw) profileData.isListed = Boolean(raw.isListed)
   delete (profileData as Record<string, unknown>).companyUserId
   delete (profileData as Record<string, unknown>).userId
   delete (profileData as Record<string, unknown>).genderId

@@ -355,6 +355,11 @@ model Profile {
   referralCode        String?   @unique
   isPublic            Boolean   @default(true)
   /**
+   * Public listing: shown in community / public card lists and the sitemap. New cards start
+   * Private (false) until the owner switches them to Public. Private cards still open by link.
+   */
+  isListed            Boolean   @default(false)
+  /**
    * Incomplete / not yet published cards show under Draft tabs in the dashboard.
    */
   isDraft             Boolean   @default(false)

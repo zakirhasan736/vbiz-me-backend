@@ -168,31 +168,37 @@ const getLandingDemoCards = async (): Promise<{ success: true; data: LandingDemo
   })
 
   const bySlug = new Map(profiles.map((p) => [String(p.slug || '').toLowerCase(), p]))
+  // A card switched to Private never shows in the landing slider.
+  const privateSlugs = new Set(
+    profiles.filter((p) => !(p as { isListed?: boolean }).isListed).map((p) => String(p.slug || '').toLowerCase())
+  )
 
-  const data: LandingDemoCardDto[] = rows.map((row) => {
-    const profile = bySlug.get(row.slug.toLowerCase())
-    const media = profile ? resolveDemoAvatar(profile) : { url: null as string | null, is_video: false }
-    const name = profile?.name?.trim() || null
-    const designation =
-      row.designationOverride?.trim() ||
-      profile?.designation?.trim() ||
-      profile?.profession?.name?.trim() ||
-      profile?.prof?.trim() ||
-      null
+  const data: LandingDemoCardDto[] = rows
+    .filter((row) => !privateSlugs.has(row.slug.toLowerCase()))
+    .map((row) => {
+      const profile = bySlug.get(row.slug.toLowerCase())
+      const media = profile ? resolveDemoAvatar(profile) : { url: null as string | null, is_video: false }
+      const name = profile?.name?.trim() || null
+      const designation =
+        row.designationOverride?.trim() ||
+        profile?.designation?.trim() ||
+        profile?.profession?.name?.trim() ||
+        profile?.prof?.trim() ||
+        null
 
-    return {
-      id: row.id,
-      category: row.category,
-      slug: row.slug,
-      name,
-      designation,
-      avatar_url: media.url,
-      avatar_is_video: media.is_video,
-      initials: twoLetterInitials(name || row.category),
-      profile_path: buildFrontendPublicCardPath(row.slug),
-      sort_order: row.sortOrder,
-    }
-  })
+      return {
+        id: row.id,
+        category: row.category,
+        slug: row.slug,
+        name,
+        designation,
+        avatar_url: media.url,
+        avatar_is_video: media.is_video,
+        initials: twoLetterInitials(name || row.category),
+        profile_path: buildFrontendPublicCardPath(row.slug),
+        sort_order: row.sortOrder,
+      }
+    })
 
   return { success: true, data }
 }
