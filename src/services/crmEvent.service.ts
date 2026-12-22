@@ -156,7 +156,11 @@ async function normalizeCreateInput(input: CreateCrmEventInput) {
   const scope = resolveCreateScope(input)
   const groupProfileIds = scope === 'group' ? await resolveGroupProfileIds(input) : []
   const explicitLeads = [
-    ...new Set([...(input.recipientLeadIds || []), input.guestUserDataId || ''].map((id) => id.trim()).filter(Boolean)),
+    ...new Set(
+      [...(input.recipientLeadIds || []), ...(input.recipientLeadIds?.length ? [] : [input.guestUserDataId || ''])]
+        .map((id) => id.trim())
+        .filter(Boolean)
+    ),
   ]
   const hasLeadTargets = explicitLeads.length > 0
 
@@ -178,27 +182,37 @@ async function normalizeCreateInput(input: CreateCrmEventInput) {
   }
 }
 
+/**
+ * Who receives a wish. Every send type works inside ONE card's CRM:
+ * - one_to_one ("One lead"): exactly the lead that was picked. Never falls back to the card's leads
+ *   (that fallback sent a "single" wish to every lead of the card).
+ * - group ("Selected leads"): exactly the picked leads, all from that card.
+ * - global ("All leads"): every contactable lead of the selected card, never the whole CRM.
+ */
+export function wishCardForGlobal(access: CrmAccessContext, profileId: string | null | undefined): string | null {
+  const picked = profileId?.trim()
+  if (picked) return picked
+  // Older clients (iPhone app) send no card: fine when the account has exactly one card.
+  if (access.profileIds && access.profileIds.length === 1) return access.profileIds[0] ?? null
+  return null
+}
+
 async function resolveWishLeadIds(
   access: CrmAccessContext,
   normalized: Awaited<ReturnType<typeof normalizeCreateInput>>,
-  input: CreateCrmEventInput
+  _input: CreateCrmEventInput
 ): Promise<string[]> {
   if (normalized.scope === 'global') {
-    // Global = every contactable lead in this actor's CRM scope.
-    // Do NOT narrow by input.profileId — that used to force corporate "all cards"
-    // wishes down to a single owner card and return "No CRM leads found".
-    const where: Prisma.GuestUserDataWhereInput = {
-      ...(access.profileIds === null
-        ? {}
-        : { profileId: { in: access.profileIds.length ? access.profileIds : ['__none__'] } }),
-      ...guestSaveCrmContactableWhere(),
+    const cardId = wishCardForGlobal(access, normalized.profileId)
+    if (!cardId) throw new AppError(400, 'Pick the card whose leads should receive this wish')
+    if (!isProfileIdInCrmScope(access, cardId)) {
+      throw new AppError(403, 'You can only create wishes for cards in your CRM scope')
     }
-    // Admin scope is profileIds === null, so this is every contactable lead in CRM.
     const ids: string[] = []
     let cursor: string | undefined
     while (ids.length < 5000) {
       const batch = await prisma.guestUserData.findMany({
-        where,
+        where: { profileId: cardId, ...guestSaveCrmContactableWhere() },
         select: { id: true },
         take: 500,
         orderBy: { id: 'asc' },
@@ -212,36 +226,29 @@ async function resolveWishLeadIds(
     return ids
   }
 
-  if (normalized.explicitLeadIds.length) {
-    const leads = await prisma.guestUserData.findMany({
-      where: {
-        id: { in: normalized.explicitLeadIds },
-        ...(access.profileIds === null ? {} : { profileId: { in: access.profileIds } }),
-        ...guestSaveCrmContactableWhere(),
-      },
-      select: { id: true, profileId: true },
-    })
-    if (!leads.length) throw new AppError(400, 'No valid CRM leads selected for this wish')
-    return leads.map((lead) => lead.id)
+  const picked = normalized.explicitLeadIds
+  if (!picked.length) {
+    throw new AppError(
+      400,
+      normalized.scope === 'one_to_one' ? 'Pick the lead who should receive this wish' : 'Pick at least one lead'
+    )
+  }
+  if (normalized.scope === 'one_to_one' && picked.length > 1) {
+    throw new AppError(400, 'A single wish goes to one lead. Use "Selected leads" for more than one.')
   }
 
-  if (input.guestUserDataId?.trim()) return [input.guestUserDataId.trim()]
-
-  // Single wish aimed at a card (no specific lead picked): that card's saved leads receive it.
-  if (normalized.scope === 'one_to_one' && normalized.profileId) {
-    const leads = await prisma.guestUserData.findMany({
-      where: {
-        profileId: normalized.profileId,
-        ...guestSaveCrmContactableWhere(),
-      },
-      select: { id: true },
-      take: 500,
-      orderBy: { createdAt: 'desc' },
-    })
-    return leads.map((lead) => lead.id)
-  }
-
-  return []
+  const leads = await prisma.guestUserData.findMany({
+    where: {
+      id: { in: picked },
+      ...(access.profileIds === null ? {} : { profileId: { in: access.profileIds } }),
+      // Leads must belong to the card the wish is for.
+      ...(normalized.profileId ? { profileId: normalized.profileId } : {}),
+      ...guestSaveCrmContactableWhere(),
+    },
+    select: { id: true },
+  })
+  if (!leads.length) throw new AppError(400, 'No valid CRM leads selected for this wish')
+  return leads.map((lead) => lead.id)
 }
 
 async function assertCanCreateEvent(
@@ -535,16 +542,17 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
   }
   const startsAt = sendNow ? new Date() : computeStartsAt(when.date, when.time, timezone)
   const attachments = normalizeAttachments(input.attachments)
-  let primaryProfileId = normalized.profileId
+  let primaryProfileId =
+    normalized.scope === 'global' ? wishCardForGlobal(access, normalized.profileId) : normalized.profileId
   const recipientLeadIds = await resolveWishLeadIds(access, normalized, input)
   if (!recipientLeadIds.length && normalized.scope === 'group') {
     throw new AppError(400, 'Select at least one CRM lead for this wish')
   }
-  if (!recipientLeadIds.length && normalized.scope === 'one_to_one' && !primaryProfileId) {
-    throw new AppError(400, 'Select a CRM lead or a card for this wish')
+  if (!recipientLeadIds.length && normalized.scope === 'one_to_one') {
+    throw new AppError(400, 'Pick the lead who should receive this wish')
   }
   if (normalized.scope === 'global' && !recipientLeadIds.length) {
-    throw new AppError(400, 'No CRM leads found to include in this global wish')
+    throw new AppError(400, 'This card has no leads with an email or phone yet')
   }
 
   // Anchor card from first lead when not explicitly provided.

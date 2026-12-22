@@ -13,6 +13,7 @@ import { bindCardChangeContext } from '../utils/cardChangeHistory'
 import catchAsyncError from '../utils/catchAsyncError'
 import { mediaFolderFor, resolveUploadArea } from '../utils/mediaAsset'
 import { cardMediaReport } from '../utils/mediaHealth'
+import { makeMediaPlayable } from '../utils/playableMedia'
 import { prisma } from '../utils/prisma'
 import s3Utils from '../utils/s3'
 import sendResponse from '../utils/sendResponse'
@@ -64,6 +65,16 @@ router.post(
       uploadedById: req.user?.id || null,
       source: 'upload' as const,
     }
+    // Video/audio in formats some phones play silently (WebM, Opus, VP9…) becomes H.264/AAC MP4.
+    const playable = await makeMediaPlayable({
+      buffer: req.file.buffer,
+      mimetype: req.file.mimetype,
+      filename: req.file.originalname,
+    })
+    req.file.buffer = playable.buffer
+    req.file.mimetype = playable.mimetype
+    req.file.originalname = playable.filename
+    req.file.size = playable.buffer.length
     const result = await s3Utils.uploadBuffer(req.file.buffer, {
       contentType: req.file.mimetype,
       filename: req.file.originalname,
@@ -134,7 +145,8 @@ router.post(
       success: true,
       statusCode: 201,
       message: 'Uploaded',
-      data: { ...result, attachment },
+      // mimeType/fileName describe the stored file (after any MP4 conversion).
+      data: { ...result, attachment, mimeType: req.file.mimetype, fileName: req.file.originalname },
     })
   })
 )
