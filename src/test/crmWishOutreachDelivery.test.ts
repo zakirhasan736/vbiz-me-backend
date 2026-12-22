@@ -24,11 +24,11 @@ describe('CRM Wish & Outreach delivery timing', () => {
     assert.match(crmEventService, /resolveWishLeadIds/)
   })
 
-  it('loads global wish leads from the full CRM scope, not a single owner profileId', () => {
+  it('loads "All leads" wishes from the selected card only (owner request, Dec 2026)', () => {
     const fnStart = crmEventService.indexOf('async function resolveWishLeadIds')
     const fnBody = crmEventService.slice(fnStart, fnStart + 2500)
-    assert.match(fnBody, /Do NOT narrow by input\.profileId/)
-    assert.doesNotMatch(fnBody, /normalized\.profileId \? \{ profileId: normalized\.profileId \}/)
+    assert.match(fnBody, /wishCardForGlobal\(access, normalized\.profileId\)/)
+    assert.match(fnBody, /profileId: cardId/)
     assert.match(crmEventService, /Lead is outside your CRM scope/)
     assert.match(crmEventService, /OR: \[\{ companyUserId \}, \{ userId: companyUserId \}\]/)
   })

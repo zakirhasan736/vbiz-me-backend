@@ -57,10 +57,10 @@ const createCrmEvent = z
     const scope =
       data.scope ?? (data.profileId || data.guestUserDataId || data.recipientLeadIds?.length ? 'one_to_one' : 'global')
     const hasLeads = Boolean(data.guestUserDataId || data.recipientLeadIds?.length)
-    if (scope === 'one_to_one' && !data.profileId && !hasLeads) {
+    if (scope === 'one_to_one' && !hasLeads) {
       ctx.addIssue({
         code: 'custom',
-        message: 'Select a CRM lead (or card) for a single wish',
+        message: 'Pick the lead who should receive this wish',
         path: ['guestUserDataId'],
       })
     }
