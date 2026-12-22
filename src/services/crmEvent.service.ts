@@ -391,6 +391,16 @@ function eventVisibleInAccess(row: CrmEventRow, access: CrmAccessContext): boole
  * - card owner (each target card): in-app + email + push — only when SOMEONE ELSE did it
  * - lead / guest: SMS (they were texted when it was scheduled)
  */
+/** The only guest on a wish's calendar event: the card owner. Never a lead (it would spoil the surprise). */
+export function wishCalendarAttendee(ownerEmails: string[]): string | null {
+  return (
+    ownerEmails
+      .find((email) => email?.trim())
+      ?.trim()
+      .toLowerCase() || null
+  )
+}
+
 async function notifyCrmEventChange(input: {
   actor: CrmActor
   actorUser: { name: string | null; email: string } | null
@@ -626,7 +636,10 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
         }),
         date: input.date,
         time: input.time,
-        attendeeEmail: recipientEmail || ownerEmails[0] || null,
+        // Owner's calendar only. The lead was invited here before, so the calendar emailed them an
+        // invitation at once and reminders before the send time: the wish was no surprise.
+        // Leads hear nothing until the wish itself arrives at the scheduled time.
+        attendeeEmail: wishCalendarAttendee(ownerEmails),
       })
 
       if (calendar) {
@@ -807,6 +820,8 @@ const update = async (actor: CrmActor, access: CrmAccessContext, id: string, inp
           }),
           date: row.date,
           time: row.time,
+          // Rescheduling keeps the event on the owner's calendar only (never invites the lead).
+          attendeeEmail: wishCalendarAttendee((await resolveOwnerEmails(row.profileId)).emails),
         })
         if (updatedCal?.meetLink && updatedCal.meetLink !== row.meetLink) {
           row = await prisma.crmEvent.update({
