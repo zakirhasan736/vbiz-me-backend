@@ -698,6 +698,8 @@ function buildMyCard(profile: Awaited<ReturnType<typeof getProfileBySlugOrThrow>
       whatsapp: profile.whatsapp,
       is_draft: profile.isDraft,
       is_public: profile.isPublic,
+      // Public listing switch: a Private card opens by link but asks search engines not to index it.
+      is_listed: (profile as { isListed?: boolean }).isListed === true,
     },
     settings,
     features,
@@ -2284,6 +2286,8 @@ const getPublicCards = async (query: {
 
   const directoryBaseWhere = {
     ...publicVisibleWhere(),
+    // Only cards switched to Public appear in community / public card lists and the sitemap.
+    isListed: true,
     slug: { not: null },
   }
 
