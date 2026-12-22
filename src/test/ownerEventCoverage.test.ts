@@ -9,7 +9,7 @@ const src = (p: string) => readFileSync(join(here, '../services', p), 'utf8')
 const savedContactPush = readFileSync(join(here, '../utils/savedContactPush.ts'), 'utf8')
 
 /** Owner alert types the service worker shows as owner (lock-screen, stay-until-dismissed) alerts. */
-const OWNER_TYPES = /type: '(save_contact|viewer_return|meeting_alert)'|savedContactPush\(/
+const OWNER_TYPES = /type: '(save_contact|viewer_return|meeting_alert)'|savedContactPush\(|savedContactAgainPush\(/
 
 /**
  * Every owner event must alert the card owner's Backoffice devices (browser or Home Screen app)
@@ -18,6 +18,11 @@ const OWNER_TYPES = /type: '(save_contact|viewer_return|meeting_alert)'|savedCon
 const EVENTS: Array<[string, string, RegExp]> = [
   ['New contact save / new CRM lead', 'publicCard.service.ts', /savedContactPush\(\{\s*qualifiedLead,/],
   ['Contact upgraded to a lead', 'publicCard.service.ts', /title: `\$\{displayName\} became a lead`/],
+  [
+    'Repeat contact save',
+    'publicCard.service.ts',
+    /emailSubject: `Contact Saves: \$\{displayName\} saved your card again`/,
+  ],
   ['Anonymous contact download', 'publicCard.service.ts', /Contact Saves: someone saved your contact from/],
   ['Returning customer', 'publicCard.service.ts', /type: 'viewer_return'/],
   ['Note left on the card', 'publicCard.service.ts', /title: 'New note on your vBiz Me card'/],
@@ -57,6 +62,6 @@ describe('every owner event alerts by push and email', () => {
   })
 
   it('saved-contact pushes are owner alerts', () => {
-    assert.equal((savedContactPush.match(/type: 'save_contact'/g) || []).length, 4)
+    assert.equal((savedContactPush.match(/type: 'save_contact'/g) || []).length, 6)
   })
 })

@@ -58,7 +58,12 @@ import {
 } from '../utils/returningSavedGuest'
 import { buildSaveContactFields } from '../utils/saveContactPayload'
 import { collectSaveContactPhotoCandidates, resolveSaveContactPhotoUrls } from '../utils/saveContactPhoto'
-import { savedContactPush } from '../utils/savedContactPush'
+import {
+  savedContactAgainPush,
+  savedContactPush,
+  shouldAlertRepeatSave,
+  stampOwnerSaveAlert,
+} from '../utils/savedContactPush'
 import { resolveProfileSharePreviewImageUrl, SHARE_PREVIEW_IMAGE_SETTING_KEY } from '../utils/sharePreviewImage'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import profileService from './profile.service'
@@ -2569,6 +2574,9 @@ const saveGuestUser = async (
   }
 
   if (existing) {
+    // A repeat save (same phone/browser, email or phone) must still alert the owner. One save tap
+    // reports twice (form + contact file), so alert at most once per short window per contact.
+    const alertRepeatSave = shouldAlertRepeatSave(existing.meta)
     const wasQualified = isQualifiedCrmLead({
       fullName: existing.fullName,
       email: existing.email,
@@ -2578,7 +2586,7 @@ const saveGuestUser = async (
       where: { id: existing.id },
       data: {
         ...guestFields,
-        meta,
+        meta: alertRepeatSave ? stampOwnerSaveAlert(meta) : meta,
       },
     })
     const nowQualified = isQualifiedCrmLead({
@@ -2618,6 +2626,30 @@ const saveGuestUser = async (
         })
         .catch((error) => logger.error('Owner contact-save upgrade notify failed', { profileId: profile.id, error }))
       // No text: texts go out only for 1-on-1, Wish & Outreach and returning customers.
+    } else if (alertRepeatSave) {
+      const displayName = crmLeadDisplayName(updated)
+      const cardName = profile.name?.trim() || 'vBiz card'
+      const area = nowQualified ? buildOwnerBackofficePath('leads') : buildOwnerBackofficePath('contacts')
+      void exactOwnerNotifyService
+        .notifyExactCardOwnerInbox({
+          profileId: profile.id,
+          title: `${displayName} saved your contact again`,
+          body: `${displayName} saved your contact again from ${cardName}.${updated.email ? ` Email: ${updated.email}.` : ''}${
+            updated.phone ? ` Phone: ${updated.phone}.` : ''
+          }`,
+          category: 'contact_save',
+          topic: nowQualified ? 'crm' : 'card',
+          href: area,
+          sendEmail: true,
+          emailSubject: `Contact Saves: ${displayName} saved your card again`,
+          emailDetails: [
+            { label: 'Contact', value: displayName },
+            ...(updated.email?.trim() ? [{ label: 'Email', value: updated.email.trim() }] : []),
+            ...(updated.phone?.trim() ? [{ label: 'Phone', value: updated.phone.trim() }] : []),
+          ],
+          push: savedContactAgainPush({ displayName, cardName, url: area }),
+        })
+        .catch((error) => logger.error('Owner repeat contact-save notify failed', { profileId: profile.id, error }))
     }
 
     return {
@@ -2639,7 +2671,7 @@ const saveGuestUser = async (
     data: {
       profileId: profile.id,
       ...guestFields,
-      meta,
+      meta: stampOwnerSaveAlert(meta),
       firstName: null,
       lastName: null,
     },
