@@ -127,6 +127,11 @@ import {
 import { recordCardChange, recordCollectionChange } from '../utils/recordCardChange'
 import { isSlugRename, recordSlugRename, releaseSlugAlias } from '../utils/slugRedirects'
 import announcementService from './announcement.service'
+import {
+  lockMemberColorEdits,
+  syncCorporateColorsFromOwner,
+  updateTouchesCorporateColors,
+} from './corporateColors.service'
 import { findLinkedCorporateParentUserId, getEffectiveEntitlements } from './entitlement.service'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 import pushService from './push.service'
@@ -2343,6 +2348,9 @@ const update = async (
     throw new AppError(403, 'This card is suspended. Contact an administrator to restore access.')
   }
 
+  // Corporate colors: a team member card can't change colors (owner card is the only source).
+  const memberColorsLocked = await lockMemberColorEdits(profileId, data)
+
   const {
     settings,
     profileSettings,
@@ -2682,6 +2690,11 @@ const update = async (
     ) {
       await safeSyncCorporateSiblingSharedContent(profileId, { type: 'profileSettings' })
     }
+  }
+
+  // Owner card colors (saved by the owner or an admin) flow to every linked team member card.
+  if (!memberColorsLocked && updateTouchesCorporateColors(data)) {
+    await syncCorporateColorsFromOwner(profileId)
   }
 
   const updated = await loadProfileDetail({ id: profileId })

@@ -10,6 +10,7 @@ import { startCardChangeHistoryCron } from './bootstrap/startCardChangeHistoryCr
 import { startCrmReminderCron } from './bootstrap/startCrmReminderCron'
 import { startMediaHealthCron } from './bootstrap/startMediaHealthCron'
 import config from './configs/config'
+import { syncAllCorporateColors } from './services/corporateColors.service'
 import { startCrmWishScheduler } from './services/crmWishScheduler'
 import logger from './utils/logger'
 import { prisma } from './utils/prisma'
@@ -31,6 +32,10 @@ const main = async () => {
     startBillingTrialCron()
     startCrmReminderCron()
     startCrmWishScheduler()
+    // Corporate colors: make every team member card match its owner card (idempotent).
+    setTimeout(() => {
+      void syncAllCorporateColors().catch((error) => logger.error('[corporate colors] startup sync failed', error))
+    }, 60_000).unref()
     startCardChangeHistoryCron()
     startMediaHealthCron()
 
