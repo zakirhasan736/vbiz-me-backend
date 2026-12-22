@@ -86,7 +86,8 @@ async function applyOwnerColors(owner: CardColors, memberProfileId: string): Pro
   const nextThemeJson = mergeThemeJsonColors(member.themeJson, owner.themeJson)
   const nextDisplay = mergeDisplayFieldColors(member.displayJson, owner.displayJson)
   const themeChanged = JSON.stringify(nextTheme ?? null) !== JSON.stringify(member.themeConfig ?? null)
-  const colorCodeChanged = (owner.colorCode ?? null) !== (member.colorCode ?? null)
+  // colorCode is a required column: only copy a real owner value.
+  const colorCodeChanged = Boolean(owner.colorCode) && owner.colorCode !== member.colorCode
   let changed = false
 
   if (themeChanged && nextTheme) {
@@ -103,7 +104,7 @@ async function applyOwnerColors(owner: CardColors, memberProfileId: string): Pro
       where: { id: memberProfileId },
       data: {
         ...(themeChanged && nextTheme ? { themeConfig: nextTheme as Prisma.InputJsonValue } : {}),
-        ...(colorCodeChanged ? { colorCode: owner.colorCode } : {}),
+        ...(colorCodeChanged && owner.colorCode ? { colorCode: owner.colorCode } : {}),
       },
     })
     changed = true
@@ -167,7 +168,10 @@ export async function lockMemberColorEdits(profileId: string, data: ColorUpdateI
     data.profileSettings.themeConfig = mergeThemeConfigColors(data.profileSettings.themeConfig, owner.themeConfig)
   }
   if ('themeConfig' in data) data.themeConfig = mergeThemeConfigColors(data.themeConfig, owner.themeConfig)
-  if ('colorCode' in data) data.colorCode = owner.colorCode
+  if ('colorCode' in data) {
+    if (owner.colorCode) data.colorCode = owner.colorCode
+    else delete data.colorCode
+  }
   if (data.settings) {
     if (THEME_JSON_SETTING_KEY in data.settings) {
       const next = mergeThemeJsonColors(data.settings[THEME_JSON_SETTING_KEY], owner.themeJson)
