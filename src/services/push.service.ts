@@ -27,6 +27,7 @@ import {
   type PushSubscriberKind,
 } from '../utils/pushAudience'
 import { fallbackPushBody, fallbackPushTitle } from '../utils/pushRecipientCopy'
+import { isFcmEndpoint, sendFcmNotification } from './appPush.service'
 import { ownerChannelOnForProfile } from './ownerAlertPrefs.service'
 
 export type PushPreferenceKey =
@@ -590,6 +591,13 @@ const deactivateEndpointEverywhere = async (endpoint: string, reason: string) =>
 }
 
 const sendOne = async (sub: { id: string; endpoint: string; p256dh: string; auth: string }, payload: PushPayload) => {
+  if (isFcmEndpoint(sub.endpoint)) {
+    return sendFcmNotification(sub, payload)
+  }
+  if (!config.VAPID.PUBLIC_KEY || !config.VAPID.PRIVATE_KEY) {
+    logger.warn('Skipping web push send: VAPID keys not configured')
+    return false
+  }
   ensureVapid()
   try {
     await webpush.sendNotification(
@@ -750,11 +758,6 @@ const sendToProfile = async (
     seenEndpoints?: Set<string>
   }
 ) => {
-  if (!config.VAPID.PUBLIC_KEY || !config.VAPID.PRIVATE_KEY) {
-    logger.warn('Skipping push send: VAPID keys not configured')
-    return { sent: 0, skipped: true as const }
-  }
-
   const deliveryAudience = options?.audience || defaultPushDeliveryAudience(partial.type)
   // Owner switched push alerts off (Settings → Notifications). The test alert still goes out so the
   // owner can check a device; customers' (followers') alerts are not affected.
@@ -919,7 +922,7 @@ const sendToVisitorDevice = async (input: {
   seenEndpoints?: Set<string>
 }) => {
   const endpointHash = input.endpointHash?.trim()
-  if (!endpointHash || !config.VAPID.PUBLIC_KEY || !config.VAPID.PRIVATE_KEY) return { sent: 0 }
+  if (!endpointHash) return { sent: 0 }
   const onThisCard = await prisma.pushSubscription.findFirst({
     where: { endpointHash, profileId: input.profileId },
     include: { preferences: true },
@@ -1122,9 +1125,6 @@ const OWNER_TEST_MAX_DELAY_SECONDS = 30
  * owner devices exist, then sends one high-urgency push to all of them after a delay.
  */
 const sendOwnerTest = async (input: { profileId: string; endpoint?: string; delaySeconds?: number }) => {
-  if (!config.VAPID.PUBLIC_KEY || !config.VAPID.PRIVATE_KEY) {
-    throw new AppError(503, 'Push notifications are not configured on the server (missing VAPID keys).')
-  }
   const profile = await prisma.profile.findUnique({
     where: { id: input.profileId },
     select: { id: true, userId: true, companyUserId: true },

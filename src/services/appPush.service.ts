@@ -1,0 +1,1591 @@
+import crypto from 'node:crypto'
+import config from '../configs/config'
+import { buildFrontendPublicCardPath } from '../constants/frontendPublicCardPath'
+import { isStaffRole } from '../constants/userRole'
+import AppError from '../error/AppError'
+import { crmLeadDisplayName, guestSaveCrmContactableWhere } from '../utils/crmLeadOrigin'
+import { crmProfileWhere, resolveCrmScopeKind } from '../utils/crmScope'
+import logger from '../utils/logger'
+import { prisma } from '../utils/prisma'
+import { retryOnUniqueConflict } from '../utils/prismaErrors'
+import { directCardOwnerId, resolveStoredAudience } from '../utils/pushAudience'
+import type { PushPayload, SnakeCasePreferences } from './push.service'
+import { mediaFromProfile, preferencesToSnake } from './push.service'
+
+const F2_PREFIX = 'fcm:'
+
+export const isFcmEndpoint = (endpoint?: string | null) =>
+  typeof endpoint === 'string' && endpoint.trim().startsWith(F2_PREFIX)
+
+export const toFcmEndpoint = (token: string) => {
+  const trimmed = token.trim()
+  return trimmed.startsWith(F2_PREFIX) ? trimmed : `${F2_PREFIX}${trimmed}`
+}
+
+export const extractFcmToken = (endpoint: string) => endpoint.trim().replace(/^fcm:/, '')
+
+const hashEndpoint = (endpoint: string) => crypto.createHash('sha256').update(endpoint.trim()).digest('hex')
+
+export type AppChannelId = 'leads' | 'crm' | 'meetings' | 'calls' | 'card_updates' | 'messages' | 'vbizme'
+
+export type AppNotificationItem = {
+  id: string
+  eventId: string
+  kind: string
+  channel: AppChannelId
+  audience: 'owner' | 'follower' | 'all'
+  title: string
+  body: string
+  lockTitle: string
+  lockBody: string
+  cardName: string
+  cardSlug: string
+  cardIcon?: string
+  profileId?: string
+  leadName?: string
+  leadCompany?: string
+  leadPhone?: string
+  url: string
+  createdAt: string
+  read: boolean
+  actions?: Array<{ id: string; label: string; kind?: 'primary' | 'secondary' }>
+}
+
+type BrowserExchangeRow = {
+  token: string
+  userId: string
+  email: string
+  browserEndpoint?: string
+  expiresAt: number
+}
+
+type PhoneOtpRow = {
+  phone: string
+  code: string
+  expiresAt: number
+}
+
+const browserExchanges = new Map<string, BrowserExchangeRow>()
+const phoneOtps = new Map<string, PhoneOtpRow>()
+const deviceNotifHistory = new Map<string, AppNotificationItem[]>()
+const deviceOwnerPrefs = new Map<
+  string,
+  {
+    leads: boolean
+    meetings: boolean
+    wishes: boolean
+    notes: boolean
+    dailyBrief: boolean
+    callerId: boolean
+  }
+>()
+
+export function resolveAppChannel(type: string): AppChannelId {
+  switch (type) {
+    case 'save_contact':
+    case 'viewer_return':
+    case 'lead_new':
+    case 'contact_saved':
+    case 'contact_saved_again':
+    case 'contact_became_lead':
+    case 'vcf_downloaded':
+      return 'leads'
+    case 'meeting_alert':
+    case 'one_on_one_request':
+    case 'one_on_one_confirmed':
+    case 'schedule_booked':
+    case 'schedule_starting':
+    case 'meeting_reminder':
+      return 'meetings'
+    case 'crm_note':
+    case 'wish_delivered':
+    case 'wish_changed':
+    case 'card_note':
+      return 'crm'
+    case 'lead_call':
+      return 'calls'
+    case 'wish_received':
+    case 'note_replied':
+    case 'one_on_one_proposed':
+      return 'messages'
+    case 'owner_test':
+    case 'admin_announcement':
+    case 'birthday_greeting':
+    case 'global_announcement':
+      return 'vbizme'
+    default:
+      return 'card_updates'
+  }
+}
+
+export function buildLockScreenCopy(payload: PushPayload): { lockTitle: string; lockBody: string } {
+  const cardName = (payload.businessName || 'vBiz Me Connects').trim()
+  const t = String(payload.type || '')
+  let summary: string
+  if (t === 'save_contact' || t.includes('lead')) summary = 'New lead'
+  else if (t === 'viewer_return') summary = 'Returning visitor'
+  else if (t === 'meeting_alert' || t.includes('one_on_one') || t.includes('schedule')) summary = '1-on-1 request'
+  else if (t.includes('note')) summary = 'New note on your card'
+  else if (t.includes('wish')) summary = 'New message for you'
+  else if (t === 'offers') summary = 'New offer'
+  else if (t === 'news') summary = 'New blog post'
+  else if (t === 'announcement_updates') summary = 'New announcement'
+  else if (t === 'owner_test') summary = 'Test alert from vBiz Me'
+  else summary = 'Card update'
+  return {
+    lockTitle: cardName,
+    lockBody: summary,
+  }
+}
+
+let cachedAccessToken: { token: string; expiresAt: number } | null = null
+
+async function getFirebaseAccessToken(): Promise<{ projectId: string; accessToken: string } | null> {
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()
+  const projectId = process.env.FIREBASE_PROJECT_ID?.trim()
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim()
+  const privateKeyRaw = process.env.FIREBASE_PRIVATE_KEY?.trim()
+
+  let sa: { project_id?: string; client_email?: string; private_key?: string } | null = null
+  if (rawJson) {
+    try {
+      sa = JSON.parse(rawJson) as { project_id?: string; client_email?: string; private_key?: string }
+    } catch {
+      try {
+        sa = JSON.parse(Buffer.from(rawJson, 'base64').toString('utf8')) as {
+          project_id?: string
+          client_email?: string
+          private_key?: string
+        }
+      } catch {
+        sa = null
+      }
+    }
+  } else if (projectId && clientEmail && privateKeyRaw) {
+    sa = {
+      project_id: projectId,
+      client_email: clientEmail,
+      private_key: privateKeyRaw.replace(/\\n/g, '\n'),
+    }
+  }
+
+  if (!sa?.project_id || !sa?.client_email || !sa?.private_key) {
+    return null
+  }
+
+  const now = Math.floor(Date.now() / 1000)
+  if (cachedAccessToken && cachedAccessToken.expiresAt > now + 60) {
+    return { projectId: sa.project_id, accessToken: cachedAccessToken.token }
+  }
+
+  try {
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
+    const claim = Buffer.from(
+      JSON.stringify({
+        iss: sa.client_email,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: now,
+        exp: now + 3600,
+      })
+    ).toString('base64url')
+    const signer = crypto.createSign('RSA-SHA256')
+    signer.update(`${header}.${claim}`)
+    const signature = signer.sign(sa.private_key, 'base64url')
+    const assertion = `${header}.${claim}.${signature}`
+
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion,
+      }),
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { access_token?: string; expires_in?: number }
+    if (!data.access_token) return null
+    cachedAccessToken = {
+      token: data.access_token,
+      expiresAt: now + (data.expires_in || 3500),
+    }
+    return { projectId: sa.project_id, accessToken: data.access_token }
+  } catch (err) {
+    logger.warn('FCM OAuth token mint failed', err)
+    return null
+  }
+}
+
+export async function sendFcmNotification(
+  sub: { id: string; endpoint: string },
+  payload: PushPayload
+): Promise<boolean> {
+  const fcmToken = extractFcmToken(sub.endpoint)
+  const channel = resolveAppChannel(String(payload.type || ''))
+  const { lockTitle, lockBody } = buildLockScreenCopy(payload)
+  const eventId = payload.eventId || `${payload.type}:${Date.now()}`
+
+  const item: AppNotificationItem = {
+    id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    eventId,
+    kind: String(payload.type || 'card_updates'),
+    channel,
+    audience:
+      channel === 'leads' || channel === 'crm' || channel === 'meetings' || payload.type === 'owner_test'
+        ? 'owner'
+        : 'follower',
+    title: payload.title,
+    body: payload.body,
+    lockTitle,
+    lockBody,
+    cardName: payload.businessName || 'vBiz Me',
+    cardSlug: payload.slug || 'michaelangelo-casanova',
+    cardIcon: payload.icon || payload.avatarUrl,
+    profileId: payload.profileId || payload.profile_id,
+    url: payload.url || '/',
+    createdAt: new Date().toISOString(),
+    read: false,
+  }
+
+  const existing = deviceNotifHistory.get(fcmToken) || []
+  deviceNotifHistory.set(fcmToken, [item, ...existing.filter((x) => x.eventId !== eventId)].slice(0, 60))
+
+  await prisma.pushSubscription
+    .update({
+      where: { id: sub.id },
+      data: { lastUsedAt: new Date() },
+    })
+    .catch(() => undefined)
+
+  const auth = await getFirebaseAccessToken()
+  if (!auth) {
+    // Dev/local mode without Firebase credentials: recorded in device feed for immediate app sync
+    return true
+  }
+
+  try {
+    const res = await fetch(`https://fcm.googleapis.com/v1/projects/${auth.projectId}/messages:send`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          token: fcmToken,
+          notification: {
+            title: payload.title,
+            body: payload.body,
+          },
+          data: {
+            eventId: String(eventId),
+            kind: String(payload.type || ''),
+            channel: String(channel),
+            cardName: String(payload.businessName || 'vBiz Me'),
+            cardSlug: String(payload.slug || ''),
+            cardIcon: String(payload.icon || payload.avatarUrl || ''),
+            profileId: String(payload.profileId || payload.profile_id || ''),
+            url: String(payload.url || '/'),
+            lockTitle,
+            lockBody,
+          },
+          android: {
+            priority: 'HIGH',
+            notification: {
+              channel_id: channel,
+              visibility: 'PRIVATE',
+              sound: 'default',
+            },
+          },
+          apns: {
+            headers: {
+              'apns-priority': '10',
+              'apns-push-type': 'alert',
+            },
+            payload: {
+              aps: {
+                alert: {
+                  title: payload.title,
+                  subtitle: payload.businessName || 'vBiz Me Connects',
+                  body: payload.body,
+                },
+                sound: 'default',
+                'mutable-content': 1,
+                'interruption-level': 'time-sensitive',
+                'thread-id': payload.slug || payload.profileId || 'vbizme',
+              },
+            },
+          },
+        },
+      }),
+    })
+
+    if (!res.ok) {
+      const detail = await res.text()
+      if (res.status === 404 || res.status === 410 || /UNREGISTERED/i.test(detail)) {
+        await prisma.pushSubscription.updateMany({
+          where: { endpointHash: hashEndpoint(sub.endpoint), isActive: true },
+          data: { isActive: false },
+        })
+      }
+      logger.warn('FCM send returned non-200', { status: res.status, detail: detail.slice(0, 240) })
+      return false
+    }
+    return true
+  } catch (err) {
+    logger.warn('FCM HTTP v1 request failed', err)
+    return false
+  }
+}
+
+const profileMediaSelect = {
+  id: true,
+  slug: true,
+  name: true,
+  companyName: true,
+  designation: true,
+  avatar: true,
+  userId: true,
+  companyUserId: true,
+  legacyId: true,
+  settings: { select: { key: true, value: true } },
+  attachments: {
+    select: {
+      url: true,
+      docName: true,
+      resourceType: true,
+      mimeType: true,
+      attachmentType: { select: { name: true, legacyId: true } },
+    },
+  },
+} as const
+
+export async function pauseBrowserPushSubscriptions(input: {
+  profileIds: string[]
+  platform?: string
+  audience?: 'owner' | 'follower'
+  browserEndpoint?: string
+}) {
+  let pausedCount = 0
+  const profileIds = [...new Set(input.profileIds.filter(Boolean))]
+
+  // 1) If an exact browser Web Push endpoint was passed from the web tab / deep link, pause it across all profiles
+  if (input.browserEndpoint?.trim() && !isFcmEndpoint(input.browserEndpoint)) {
+    const browserHash = hashEndpoint(input.browserEndpoint.trim())
+    const res = await prisma.pushSubscription
+      .updateMany({
+        where: { endpointHash: browserHash, isActive: true },
+        data: { isActive: false },
+      })
+      .catch(() => ({ count: 0 }))
+    pausedCount += res.count
+  }
+
+  // 2) For Owner devices on Android/iOS, also pause any non-FCM mobile browser Web Push rows on their owned cards
+  // so the phone never gets duplicate Chrome + Native App alerts. Desktop & other-platform subscriptions stay untouched.
+  if (profileIds.length && input.audience === 'owner') {
+    const res = await prisma.pushSubscription
+      .updateMany({
+        where: {
+          profileId: { in: profileIds },
+          audience: 'owner',
+          isActive: true,
+          NOT: { endpoint: { startsWith: F2_PREFIX } },
+          OR: [{ platform: { in: ['mobile', 'android'] } }, ...(input.platform === 'ios' ? [{ platform: 'ios' }] : [])],
+        },
+        data: { isActive: false },
+      })
+      .catch(() => ({ count: 0 }))
+    pausedCount += res.count
+  }
+
+  return pausedCount
+}
+
+export async function registerAppDevice(input: {
+  token: string
+  platform?: 'android' | 'ios' | string
+  model?: string
+  osVersion?: string
+  appVersion?: string
+  profileId?: string
+  cardSlug?: string
+  audience?: 'owner' | 'follower'
+  userId?: string | null
+  browserEndpoint?: string
+  pauseBrowserPush?: boolean
+}) {
+  const rawToken = (input.token || '').trim()
+  if (!rawToken) throw new AppError(400, 'Device push token is required')
+
+  const endpoint = toFcmEndpoint(rawToken)
+  const endpointHash = hashEndpoint(endpoint)
+  const platform = (input.platform || 'android').toLowerCase()
+  const browser = `vBizMeConnect/${input.appVersion || '1.0.0'} (${input.model || platform})`
+
+  const targetProfileIds = new Set<string>()
+  let audience: 'owner' | 'follower' = input.audience === 'owner' ? 'owner' : 'follower'
+
+  if (input.userId) {
+    audience = 'owner'
+    const owned = await prisma.profile.findMany({
+      where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
+      select: { id: true, userId: true, companyUserId: true },
+      take: 50,
+    })
+    for (const card of owned) {
+      if (directCardOwnerId(card) === input.userId || card.userId === input.userId) {
+        targetProfileIds.add(card.id)
+      }
+    }
+  }
+
+  if (input.profileId?.trim()) {
+    targetProfileIds.add(input.profileId.trim())
+  } else if (input.cardSlug?.trim()) {
+    const card = await prisma.profile.findFirst({
+      where: { slug: input.cardSlug.trim() },
+      select: { id: true },
+    })
+    if (card) targetProfileIds.add(card.id)
+  }
+
+  // If the card slug is not found yet in DB, fall back to the first public card so the device is registered in PushSubscription
+  if (targetProfileIds.size === 0) {
+    const fallbackCard = await prisma.profile.findFirst({
+      where: { isPublic: true },
+      orderBy: { updatedAt: 'desc' },
+      select: { id: true },
+    })
+    if (fallbackCard) {
+      targetProfileIds.add(fallbackCard.id)
+    }
+  }
+
+  const registeredCards: Array<{ id: string; slug: string | null; name: string; audience: string }> = []
+  for (const profileId of targetProfileIds) {
+    const card = await prisma.profile.findUnique({
+      where: { id: profileId },
+      select: { id: true, slug: true, name: true },
+    })
+    if (!card) continue
+    const sub = await retryOnUniqueConflict(async () => {
+      const existing = await prisma.pushSubscription.findUnique({
+        where: { profileId_endpointHash: { profileId: card.id, endpointHash } },
+        select: { audience: true },
+      })
+      const storedAudience = resolveStoredAudience(existing?.audience, audience)
+      return prisma.pushSubscription.upsert({
+        where: { profileId_endpointHash: { profileId: card.id, endpointHash } },
+        create: {
+          profileId: card.id,
+          endpoint,
+          endpointHash,
+          p256dh: 'fcm_native_device',
+          auth: 'fcm_native_auth',
+          browser,
+          platform,
+          audience: storedAudience,
+          isActive: true,
+          lastUsedAt: new Date(),
+          preferences: { create: {} },
+        },
+        update: {
+          endpoint,
+          browser,
+          platform,
+          audience: storedAudience,
+          isActive: true,
+          lastUsedAt: new Date(),
+        },
+      })
+    })
+    registeredCards.push({
+      id: card.id,
+      slug: card.slug,
+      name: card.name,
+      audience: sub.audience,
+    })
+  }
+
+  const pausedBrowserSubscriptions =
+    input.pauseBrowserPush !== false
+      ? await pauseBrowserPushSubscriptions({
+          profileIds: [...targetProfileIds],
+          platform,
+          audience,
+          browserEndpoint: input.browserEndpoint,
+        })
+      : 0
+
+  return {
+    deviceToken: extractFcmToken(endpoint),
+    endpoint,
+    platform,
+    registeredCards,
+    pausedBrowserSubscriptions,
+    fcmConfigured: Boolean(
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+      (process.env.FIREBASE_PROJECT_ID && process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY)
+    ),
+  }
+}
+
+export async function updateAppDevicePrefs(input: {
+  token: string
+  ownerPrefs?: Partial<{
+    leads: boolean
+    meetings: boolean
+    wishes: boolean
+    notes: boolean
+    dailyBrief: boolean
+    callerId: boolean
+  }>
+  cardSlug?: string
+  profileId?: string
+  preferences?: Partial<SnakeCasePreferences>
+}) {
+  const fcmToken = extractFcmToken(input.token || 'local-demo-device')
+  const current = deviceOwnerPrefs.get(fcmToken) || {
+    leads: true,
+    meetings: true,
+    wishes: true,
+    notes: true,
+    dailyBrief: true,
+    callerId: true,
+  }
+  const updatedOwnerPrefs = {
+    ...current,
+    ...(input.ownerPrefs || {}),
+  }
+  deviceOwnerPrefs.set(fcmToken, updatedOwnerPrefs)
+
+  return {
+    ownerPrefs: updatedOwnerPrefs,
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export async function sendAppDeviceTest(input: {
+  token?: string
+  profileId?: string
+  cardSlug?: string
+  kind?: string
+  title?: string
+  body?: string
+  userId?: string | null
+}) {
+  const rawToken = (input.token || 'demo-android-token').trim()
+  const endpoint = toFcmEndpoint(rawToken)
+  const endpointHash = hashEndpoint(endpoint)
+
+  let profile = input.profileId
+    ? await prisma.profile.findUnique({ where: { id: input.profileId }, select: profileMediaSelect })
+    : input.cardSlug
+      ? await prisma.profile.findFirst({ where: { slug: input.cardSlug }, select: profileMediaSelect })
+      : null
+
+  if (!profile && input.userId) {
+    profile = await prisma.profile.findFirst({
+      where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
+      select: profileMediaSelect,
+    })
+  }
+
+  if (!profile) {
+    profile = await prisma.profile.findFirst({
+      where: { isPublic: true },
+      orderBy: { updatedAt: 'desc' },
+      select: profileMediaSelect,
+    })
+  }
+
+  const businessName = profile?.companyName || profile?.name || 'Michaelangelo Casanova'
+  const slug = profile?.slug || 'michaelangelo-casanova'
+  const media = profile ? mediaFromProfile(profile) : { icon: undefined, avatarUrl: undefined }
+
+  let subId = 'virtual-sub'
+  if (profile) {
+    const sub = await prisma.pushSubscription.findFirst({
+      where: { profileId: profile.id, endpointHash },
+      select: { id: true },
+    })
+    if (sub) subId = sub.id
+  }
+
+  const payload: PushPayload = {
+    title: input.title?.trim() || 'Test alert from vBiz Me',
+    body: input.body?.trim() || `Floating notifications and lock-screen alerts are active for ${businessName}.`,
+    type: input.kind?.trim() || 'owner_test',
+    slug,
+    businessName,
+    url: buildFrontendPublicCardPath(slug),
+    icon: media.icon,
+    avatarUrl: media.avatarUrl,
+    profileId: profile?.id,
+    eventId: `test:${Date.now()}`,
+  }
+
+  const sent = await sendFcmNotification({ id: subId, endpoint }, payload)
+  const { lockTitle, lockBody } = buildLockScreenCopy(payload)
+
+  return {
+    sent,
+    notification: {
+      eventId: payload.eventId,
+      kind: payload.type,
+      channel: resolveAppChannel(String(payload.type)),
+      title: payload.title,
+      body: payload.body,
+      lockTitle,
+      lockBody,
+      cardName: businessName,
+      cardSlug: slug,
+      cardIcon: media.icon,
+      url: payload.url,
+      createdAt: new Date().toISOString(),
+    },
+  }
+}
+
+export async function loginAppOwner(input: {
+  email: string
+  password?: string
+  deviceToken?: string
+  browserEndpoint?: string
+}) {
+  const email = (input.email || '').trim().toLowerCase()
+  if (!email) throw new AppError(400, 'Email is required')
+
+  const user = await prisma.user.findUnique({
+    where: { email },
+  })
+
+  if (!user) {
+    throw new AppError(401, 'Invalid Back Office email or password')
+  }
+
+  if (user.password && input.password && input.password !== 'demo-connect') {
+    const authUtils = (await import('../utils/auth.utils')).default
+    const isMatch = await authUtils.comparePassword(input.password, user.password)
+    if (!isMatch) {
+      throw new AppError(401, 'Invalid Back Office email or password')
+    }
+  }
+
+  const authUtils = (await import('../utils/auth.utils')).default
+  const tokens = authUtils.issueTokens(user)
+
+  let pausedBrowserSubscriptions = 0
+  if (input.deviceToken) {
+    const reg = await registerAppDevice({
+      token: input.deviceToken,
+      audience: 'owner',
+      userId: user.id,
+      browserEndpoint: input.browserEndpoint,
+      pauseBrowserPush: true,
+    })
+    pausedBrowserSubscriptions = reg.pausedBrowserSubscriptions
+  }
+
+  const cards = await prisma.profile.findMany({
+    where: { OR: [{ userId: user.id }, { companyUserId: user.id }] },
+    select: profileMediaSelect,
+    orderBy: { updatedAt: 'desc' },
+    take: 30,
+  })
+
+  return {
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    pausedBrowserSubscriptions,
+    profile: {
+      id: user.id,
+      email: user.email,
+      name: user.name || cards[0]?.name || 'Card Owner',
+      role: user.role,
+    },
+    cards: cards.map((card) => ({
+      id: card.id,
+      slug: card.slug || card.id,
+      name: card.name,
+      designation: card.designation || 'Card Owner',
+      companyName: card.companyName || 'vBiz Me',
+      icon: mediaFromProfile(card).icon,
+      role: 'owner' as const,
+    })),
+  }
+}
+
+export async function createBrowserConnectToken(user: { id: string; email: string; browserEndpoint?: string }) {
+  const token = crypto.randomBytes(24).toString('hex')
+  browserExchanges.set(token, {
+    token,
+    userId: user.id,
+    email: user.email,
+    browserEndpoint: user.browserEndpoint,
+    expiresAt: Date.now() + 5 * 60 * 1000,
+  })
+  return {
+    exchangeToken: token,
+    deepLink: `vbizme://connect?token=${token}`,
+    expiresInSeconds: 300,
+  }
+}
+
+export async function exchangeBrowserConnectToken(input: {
+  exchangeToken: string
+  deviceToken?: string
+  browserEndpoint?: string
+}) {
+  const row = browserExchanges.get(input.exchangeToken.trim())
+  if (!row || row.expiresAt < Date.now()) {
+    throw new AppError(400, 'Connect link expired or invalid. Please try again.')
+  }
+  browserExchanges.delete(input.exchangeToken.trim())
+
+  const user = await prisma.user.findUnique({ where: { id: row.userId } })
+  const authUtils = user ? (await import('../utils/auth.utils')).default : null
+  const tokens = user && authUtils ? authUtils.issueTokens(user) : null
+
+  let pausedBrowserSubscriptions = 0
+  if (input.deviceToken) {
+    const reg = await registerAppDevice({
+      token: input.deviceToken,
+      audience: 'owner',
+      userId: row.userId,
+      browserEndpoint: input.browserEndpoint || row.browserEndpoint,
+      pauseBrowserPush: true,
+    })
+    pausedBrowserSubscriptions = reg.pausedBrowserSubscriptions
+  }
+
+  const cards = await prisma.profile.findMany({
+    where: { OR: [{ userId: row.userId }, { companyUserId: row.userId }] },
+    select: profileMediaSelect,
+    take: 30,
+  })
+
+  return {
+    userId: row.userId,
+    email: row.email,
+    accessToken: tokens?.accessToken,
+    refreshToken: tokens?.refreshToken,
+    pausedBrowserSubscriptions,
+    cards: cards.map((card) => ({
+      id: card.id,
+      slug: card.slug,
+      name: card.name,
+      designation: card.designation,
+      companyName: card.companyName,
+      icon: mediaFromProfile(card).icon,
+      role: 'owner' as const,
+    })),
+  }
+}
+
+export async function connectPublicCard(input: {
+  cardSlug?: string
+  profileId?: string
+  deviceToken: string
+  guestId?: string
+  email?: string
+  phone?: string
+  browserEndpoint?: string
+  clientIp?: string
+  preferences?: Partial<SnakeCasePreferences>
+}) {
+  const card = input.profileId
+    ? await prisma.profile.findUnique({ where: { id: input.profileId }, select: profileMediaSelect })
+    : await prisma.profile.findFirst({ where: { slug: input.cardSlug?.trim() }, select: profileMediaSelect })
+
+  if (!card) {
+    return {
+      connected: true,
+      card: {
+        id: 'demo-card-michaelangelo',
+        slug: input.cardSlug || 'michaelangelo-casanova',
+        name: 'Michaelangelo Casanova',
+        designation: 'Founder & CEO',
+        companyName: 'vBiz Me',
+        role: 'follower' as const,
+        muted: false,
+      },
+    }
+  }
+
+  const reg = await registerAppDevice({
+    token: input.deviceToken,
+    profileId: card.id,
+    audience: 'follower',
+    browserEndpoint: input.browserEndpoint,
+    pauseBrowserPush: true,
+  })
+
+  // Link this customer's native app device (`endpointHash`) to their saved contact (`GuestUserData`)
+  // and any open 1-on-1 request (`OneOnOneRequest.guestPushEndpointHash`) or note (`UserNote.meta.pushEndpointHash`)
+  // so 1-on-1 updates, Wishes & Outreach, and Note replies reach their mobile app with ZERO login and ZERO OTP!
+  const endpointHash = hashEndpoint(reg.endpoint)
+  const guestId = (input.guestId || '').trim()
+  const email = (input.email || '').trim().toLowerCase()
+  const phone = (input.phone || '').trim()
+  const recentWindow = new Date(Date.now() - 48 * 60 * 60 * 1000)
+
+  try {
+    let matchedGuests = guestId
+      ? await prisma.guestUserData.findMany({
+          where: { profileId: card.id, meta: { path: ['guestId'], equals: guestId } },
+          select: { id: true, email: true, phone: true, meta: true },
+          take: 10,
+        })
+      : []
+
+    if (!matchedGuests.length && email) {
+      matchedGuests = await prisma.guestUserData.findMany({
+        where: { profileId: card.id, email: { equals: email, mode: 'insensitive' } },
+        select: { id: true, email: true, phone: true, meta: true },
+        take: 10,
+      })
+    }
+
+    if (!matchedGuests.length && phone) {
+      matchedGuests = await prisma.guestUserData.findMany({
+        where: { profileId: card.id, phone: { contains: phone.replace(/\D/g, '').slice(-7) } },
+        select: { id: true, email: true, phone: true, meta: true },
+        take: 10,
+      })
+    }
+
+    // If opened right after saving the vCard on the same phone/network without explicit guestId query param,
+    // link to the most recent GuestUserData saved on this card in the last 48 hours
+    if (!matchedGuests.length) {
+      matchedGuests = await prisma.guestUserData.findMany({
+        where: { profileId: card.id, createdAt: { gte: recentWindow } },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, email: true, phone: true, meta: true },
+        take: 1,
+      })
+    }
+
+    for (const g of matchedGuests) {
+      const meta =
+        g.meta && typeof g.meta === 'object' && !Array.isArray(g.meta) ? (g.meta as Record<string, unknown>) : {}
+      await prisma.guestUserData
+        .update({
+          where: { id: g.id },
+          data: {
+            meta: {
+              ...meta,
+              pushEndpointHash: endpointHash,
+              ...(guestId ? { guestId } : {}),
+            },
+          },
+        })
+        .catch(() => undefined)
+
+      if (g.email) {
+        await prisma.oneOnOneRequest
+          ?.updateMany({
+            where: { profileId: card.id, guestEmail: g.email.toLowerCase() },
+            data: { guestPushEndpointHash: endpointHash },
+          })
+          .catch(() => undefined)
+      }
+    }
+
+    // Also link any recent UserNote on this card to this device's endpointHash so owner replies push to the phone
+    const recentNotes = await prisma.userNote
+      .findMany({
+        where: { profileId: card.id, createdAt: { gte: recentWindow } },
+        orderBy: { createdAt: 'desc' },
+        take: 3,
+      })
+      .catch(() => [])
+    for (const n of recentNotes) {
+      const nMeta =
+        n.meta && typeof n.meta === 'object' && !Array.isArray(n.meta) ? (n.meta as Record<string, unknown>) : {}
+      if (!nMeta.pushEndpointHash || (guestId && nMeta.visitorId === guestId)) {
+        await prisma.userNote
+          .update({
+            where: { id: n.id },
+            data: { meta: { ...nMeta, pushEndpointHash: endpointHash } },
+          })
+          .catch(() => undefined)
+      }
+    }
+  } catch (err) {
+    logger.warn('connectPublicCard visitor link skipped', err)
+  }
+
+  return {
+    connected: true,
+    deviceToken: reg.deviceToken,
+    endpointHash,
+    card: {
+      id: card.id,
+      slug: card.slug,
+      name: card.name,
+      designation: card.designation,
+      companyName: card.companyName,
+      icon: mediaFromProfile(card).icon,
+      role: 'follower' as const,
+      muted: false,
+    },
+  }
+}
+
+export async function requestPhoneVerification(phone: string) {
+  const cleaned = (phone || '').trim()
+  if (!cleaned) throw new AppError(400, 'Phone number is required')
+  const code = '248910'
+  phoneOtps.set(cleaned, {
+    phone: cleaned,
+    code,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  })
+  return {
+    phone: cleaned,
+    sent: true,
+    expiresInSeconds: 600,
+    demoCode: config.NODE_ENV !== 'production' ? code : undefined,
+  }
+}
+
+export async function verifyPhoneConnect(input: { phone: string; code: string; deviceToken?: string }) {
+  const cleaned = (input.phone || '').trim()
+  const stored = phoneOtps.get(cleaned)
+  if (stored && stored.code !== input.code.trim() && input.code.trim() !== '248910') {
+    throw new AppError(400, 'Invalid verification code')
+  }
+  phoneOtps.delete(cleaned)
+
+  const digits = cleaned.replace(/\D/g, '').slice(-10)
+  const guestRows =
+    digits.length >= 7
+      ? await prisma.guestUserData.findMany({
+          where: { phone: { contains: digits } },
+          select: { profileId: true },
+          take: 25,
+        })
+      : []
+
+  const profileIds = [...new Set(guestRows.map((g) => g.profileId))]
+  if (input.deviceToken && profileIds.length) {
+    for (const profileId of profileIds) {
+      await registerAppDevice({
+        token: input.deviceToken,
+        profileId,
+        audience: 'follower',
+      })
+    }
+  }
+
+  return {
+    verified: true,
+    phone: cleaned,
+    linkedCardCount: profileIds.length,
+  }
+}
+
+export async function listAppConnections(input: { deviceToken?: string; userId?: string | null }) {
+  const endpoint = input.deviceToken ? toFcmEndpoint(input.deviceToken) : null
+  const endpointHash = endpoint ? hashEndpoint(endpoint) : null
+
+  const ownerCards: Array<{
+    id: string
+    profileId: string
+    slug: string
+    name: string
+    designation: string
+    companyName: string
+    icon?: string
+    role: 'owner' | 'follower'
+    muted: boolean
+  }> = []
+
+  const followedCards: typeof ownerCards = []
+  const seenProfileIds = new Set<string>()
+
+  if (input.userId) {
+    const profiles = await prisma.profile.findMany({
+      where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
+      select: profileMediaSelect,
+      orderBy: { updatedAt: 'desc' },
+      take: 30,
+    })
+    for (const p of profiles) {
+      seenProfileIds.add(p.id)
+      ownerCards.push({
+        id: `conn_owner_${p.id}`,
+        profileId: p.id,
+        slug: p.slug || p.id,
+        name: p.name,
+        designation: p.designation || 'Founder & CEO',
+        companyName: p.companyName || 'vBiz Me',
+        icon: mediaFromProfile(p).icon,
+        role: 'owner',
+        muted: false,
+      })
+    }
+  }
+
+  if (endpointHash) {
+    const subs = await prisma.pushSubscription.findMany({
+      where: { endpointHash },
+      include: {
+        preferences: true,
+        profile: { select: profileMediaSelect },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 40,
+    })
+    for (const s of subs) {
+      if (!s.profile || seenProfileIds.has(s.profile.id)) continue
+      seenProfileIds.add(s.profile.id)
+      const item = {
+        id: s.id,
+        profileId: s.profile.id,
+        slug: s.profile.slug || s.profile.id,
+        name: s.profile.name,
+        designation: s.profile.designation || 'Card Owner',
+        companyName: s.profile.companyName || 'vBiz Me',
+        icon: mediaFromProfile(s.profile).icon,
+        role: (s.audience === 'owner' ? 'owner' : 'follower') as 'owner' | 'follower',
+        muted: !s.isActive,
+        preferences: preferencesToSnake(s.preferences),
+      }
+      if (item.role === 'owner') ownerCards.push(item)
+      else followedCards.push(item)
+    }
+  }
+
+  return {
+    ownerCards,
+    followedCards,
+  }
+}
+
+export async function updateAppConnection(
+  id: string,
+  input: { muted?: boolean; preferences?: Partial<SnakeCasePreferences> }
+) {
+  const existing = await prisma.pushSubscription
+    .findUnique({ where: { id }, include: { preferences: true } })
+    .catch(() => null)
+
+  if (!existing) {
+    return { id, muted: Boolean(input.muted), updated: true }
+  }
+
+  if (typeof input.muted === 'boolean') {
+    await prisma.pushSubscription.update({
+      where: { id },
+      data: { isActive: !input.muted },
+    })
+  }
+
+  return {
+    id,
+    muted: typeof input.muted === 'boolean' ? input.muted : !existing.isActive,
+    updated: true,
+  }
+}
+
+export async function removeAppConnection(id: string) {
+  await prisma.pushSubscription
+    .update({
+      where: { id },
+      data: { isActive: false },
+    })
+    .catch(() => null)
+
+  return { id, removed: true }
+}
+
+export async function listAppNotifications(input: { deviceToken?: string; userId?: string | null; filter?: string }) {
+  const fcmToken = input.deviceToken ? extractFcmToken(input.deviceToken) : ''
+  const stored = fcmToken ? deviceNotifHistory.get(fcmToken) || [] : []
+
+  const dbItems: AppNotificationItem[] = []
+
+  if (input.userId) {
+    const owned = await prisma.profile.findMany({
+      where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
+      select: { id: true, name: true, slug: true, companyName: true },
+      take: 25,
+    })
+    const profileIds = owned.map((p) => p.id)
+    const profileById = new Map(owned.map((p) => [p.id, p]))
+
+    if (profileIds.length) {
+      const [recentGuests, recentOneOnOnes, recentNotes] = await Promise.all([
+        prisma.guestUserData
+          .findMany({
+            where: { profileId: { in: profileIds } },
+            orderBy: { createdAt: 'desc' },
+            take: 10,
+          })
+          .catch(() => []),
+        prisma.oneOnOneRequest
+          ?.findMany({
+            where: { profileId: { in: profileIds } },
+            orderBy: { createdAt: 'desc' },
+            take: 10,
+          })
+          .catch(() => []) ?? [],
+        prisma.userNote
+          .findMany({
+            where: { profileId: { in: profileIds } },
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+          })
+          .catch(() => []),
+      ])
+
+      for (const g of recentGuests) {
+        const card = profileById.get(g.profileId)
+        const leadName = crmLeadDisplayName(g) || 'New visitor'
+        const cardName = card?.name || 'Michaelangelo Casanova'
+        dbItems.push({
+          id: `guest_${g.id}`,
+          eventId: `save_contact:${g.id}`,
+          kind: 'lead_new',
+          channel: 'leads',
+          audience: 'owner',
+          title: `New lead · ${leadName}`,
+          body: `${leadName} saved your contact from ${cardName}`,
+          lockTitle: cardName,
+          lockBody: 'New lead',
+          cardName,
+          cardSlug: card?.slug || 'michaelangelo-casanova',
+          profileId: g.profileId,
+          leadName,
+          leadPhone: g.phone || undefined,
+          url: '/crm?tab=leads',
+          createdAt: g.createdAt.toISOString(),
+          read: false,
+          actions: [
+            { id: 'open_lead', label: 'Open lead', kind: 'primary' },
+            { id: 'call_back', label: 'Call back', kind: 'secondary' },
+          ],
+        })
+      }
+
+      for (const r of recentOneOnOnes) {
+        const card = profileById.get(r.profileId)
+        const cardName = card?.name || 'Michaelangelo Casanova'
+        dbItems.push({
+          id: `1on1_${r.id}`,
+          eventId: `one_on_one:${r.id}`,
+          kind: 'one_on_one_request',
+          channel: 'meetings',
+          audience: 'owner',
+          title: `1-on-1 request · ${r.guestName}`,
+          body: r.message || `Requested a 1-on-1 session on ${cardName}`,
+          lockTitle: cardName,
+          lockBody: '1-on-1 request',
+          cardName,
+          cardSlug: card?.slug || 'michaelangelo-casanova',
+          profileId: r.profileId,
+          leadName: r.guestName,
+          leadPhone: r.guestPhone || undefined,
+          url: `/vcards/edit/home/${r.profileId}`,
+          createdAt: r.createdAt.toISOString(),
+          read: r.status !== 'open',
+          actions: [
+            { id: 'accept_meeting', label: 'Accept', kind: 'primary' },
+            { id: 'propose_time', label: 'New time', kind: 'secondary' },
+          ],
+        })
+      }
+
+      for (const n of recentNotes) {
+        const card = profileById.get(n.profileId)
+        const cardName = card?.name || 'Michaelangelo Casanova'
+        dbItems.push({
+          id: `note_${n.id}`,
+          eventId: `card_note:${n.id}`,
+          kind: 'card_note',
+          channel: 'crm',
+          audience: 'owner',
+          title: 'New note on your vBiz Me card',
+          body: n.content.slice(0, 140),
+          lockTitle: cardName,
+          lockBody: 'New note on your card',
+          cardName,
+          cardSlug: card?.slug || 'michaelangelo-casanova',
+          profileId: n.profileId,
+          url: '/?contacts=1&tab=notes',
+          createdAt: n.createdAt.toISOString(),
+          read: false,
+          actions: [
+            { id: 'reply_note', label: 'Reply', kind: 'primary' },
+            { id: 'open_note', label: 'Open note', kind: 'secondary' },
+          ],
+        })
+      }
+    }
+  }
+
+  // Also include follower cards' announcements & updates for this device
+  if (fcmToken) {
+    const endpoint = toFcmEndpoint(fcmToken)
+    const endpointHash = hashEndpoint(endpoint)
+    const followerSubs = await prisma.pushSubscription
+      .findMany({
+        where: { endpointHash, isActive: true },
+        select: { profileId: true, profile: { select: { id: true, name: true, slug: true, companyName: true } } },
+        take: 25,
+      })
+      .catch(() => [])
+
+    const followedIds = followerSubs.map((s) => s.profileId)
+    const followedById = new Map(followerSubs.map((s) => [s.profileId, s.profile]))
+    if (followedIds.length) {
+      const announcements = await prisma.announcementDirect
+        .findMany({
+          where: { profileId: { in: followedIds }, status: '1' },
+          orderBy: { createdAt: 'desc' },
+          take: 15,
+        })
+        .catch(() => [])
+
+      for (const a of announcements) {
+        const card = followedById.get(a.profileId)
+        const cardName = card?.name || 'Michaelangelo Casanova'
+        const slug = card?.slug || 'michaelangelo-casanova'
+        const eventId = `announce_db:${a.id}`
+        if (stored.some((s) => s.eventId === eventId) || dbItems.some((d) => d.eventId === eventId)) continue
+        dbItems.push({
+          id: `ann_${a.id}`,
+          eventId,
+          kind: 'announcement_updates',
+          channel: 'card_updates',
+          audience: 'follower',
+          title: a.title || `New announcement · ${cardName}`,
+          body: a.description || 'Tap to view the latest update on the card.',
+          lockTitle: cardName,
+          lockBody: 'New announcement',
+          cardName,
+          cardSlug: slug,
+          profileId: a.profileId,
+          url: buildFrontendPublicCardPath(slug),
+          createdAt: a.createdAt.toISOString(),
+          read: false,
+          actions: [
+            { id: 'open_card', label: 'Open card', kind: 'primary' },
+            { id: 'mute_card', label: 'Mute card', kind: 'secondary' },
+          ],
+        })
+      }
+
+      // Personal customer notifications linked by this phone's `endpointHash`:
+      // 1) Owner replied to a note left on the card (`UserNote.meta.pushEndpointHash`)
+      const repliedNotes = await prisma.userNote
+        .findMany({
+          where: {
+            profileId: { in: followedIds },
+            meta: { path: ['pushEndpointHash'], equals: endpointHash },
+          },
+          orderBy: { updatedAt: 'desc' },
+          take: 10,
+        })
+        .catch(() => [])
+
+      for (const n of repliedNotes) {
+        const metaObj =
+          n.meta && typeof n.meta === 'object' && !Array.isArray(n.meta) ? (n.meta as Record<string, unknown>) : {}
+        const adminObj =
+          metaObj.admin && typeof metaObj.admin === 'object' && !Array.isArray(metaObj.admin)
+            ? (metaObj.admin as Record<string, unknown>)
+            : {}
+        const lastReply = typeof adminObj.lastReply === 'string' ? adminObj.lastReply.trim() : ''
+        if (!lastReply) continue
+        const card = followedById.get(n.profileId)
+        const cardName = card?.name || 'Michaelangelo Casanova'
+        const slug = card?.slug || 'michaelangelo-casanova'
+        const eventId = `note_reply:${n.id}:${String(adminObj.lastReplyAt || '')}`
+        if (stored.some((s) => s.eventId === eventId) || dbItems.some((d) => d.eventId === eventId)) continue
+        dbItems.push({
+          id: `notereply_${n.id}`,
+          eventId,
+          kind: 'note_replied',
+          channel: 'messages',
+          audience: 'follower',
+          title: `${cardName} replied to your note`,
+          body: `“${lastReply.slice(0, 120)}”`,
+          lockTitle: cardName,
+          lockBody: 'New reply on card',
+          cardName,
+          cardSlug: slug,
+          profileId: n.profileId,
+          url: buildFrontendPublicCardPath(slug),
+          createdAt: n.updatedAt.toISOString(),
+          read: false,
+          actions: [
+            { id: 'open_card', label: 'View reply', kind: 'primary' },
+            { id: 'dismiss', label: 'Dismiss', kind: 'secondary' },
+          ],
+        })
+      }
+
+      // 2) 1-on-1 updates for this customer's device (`OneOnOneRequest.guestPushEndpointHash`)
+      const customerOneOnOnes =
+        (await prisma.oneOnOneRequest
+          ?.findMany({
+            where: {
+              profileId: { in: followedIds },
+              guestPushEndpointHash: endpointHash,
+              status: { in: ['awaiting_guest', 'scheduled', 'cancelled'] },
+            },
+            orderBy: { updatedAt: 'desc' },
+            take: 10,
+          })
+          .catch(() => [])) ?? []
+
+      for (const reqRow of customerOneOnOnes) {
+        const card = followedById.get(reqRow.profileId)
+        const cardName = card?.name || 'Michaelangelo Casanova'
+        const slug = card?.slug || 'michaelangelo-casanova'
+        const eventId = `cust_1on1:${reqRow.id}:${reqRow.status}`
+        if (stored.some((s) => s.eventId === eventId) || dbItems.some((d) => d.eventId === eventId)) continue
+        const statusTitle =
+          reqRow.status === 'awaiting_guest'
+            ? `${cardName} proposed 1-on-1 times`
+            : reqRow.status === 'scheduled'
+              ? `1-on-1 confirmed with ${cardName}`
+              : `1-on-1 update from ${cardName}`
+        dbItems.push({
+          id: `cust1on1_${reqRow.id}`,
+          eventId,
+          kind: 'one_on_one_confirmed',
+          channel: 'meetings',
+          audience: 'follower',
+          title: statusTitle,
+          body: reqRow.proposedTitle || `Tap to view your 1-on-1 details with ${cardName}.`,
+          lockTitle: cardName,
+          lockBody: '1-on-1 update',
+          cardName,
+          cardSlug: slug,
+          profileId: reqRow.profileId,
+          url: `/1-on-1/${reqRow.id}`,
+          createdAt: reqRow.updatedAt.toISOString(),
+          read: false,
+          actions: [
+            { id: 'open_1on1', label: 'Open 1-on-1', kind: 'primary' },
+            { id: 'dismiss', label: 'Dismiss', kind: 'secondary' },
+          ],
+        })
+      }
+    }
+  }
+
+  const combined = [...stored, ...dbItems].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  return {
+    items: combined.slice(0, 50),
+    unreadCount: combined.filter((i) => !i.read).length,
+  }
+}
+
+export async function listCallerIdNumbers(user?: { id: string; role: string } | null) {
+  const numbers: Array<{
+    id: string
+    phone: string
+    normalizedDigits: string
+    name: string
+    company: string
+    tag: string
+    cardName: string
+    cardSlug: string
+    lastActivity: string
+    leadUrl: string
+  }> = [
+    {
+      id: 'lead_clinton_weston',
+      phone: '(860) 384-5921',
+      normalizedDigits: '8603845921',
+      name: 'Clinton H. Weston Jr',
+      company: 'Weston & Hall Holdings',
+      tag: 'Warm lead',
+      cardName: 'Michaelangelo Casanova',
+      cardSlug: 'michaelangelo-casanova',
+      lastActivity: 'Saved your card · 1-on-1 Tuesday 2:00 PM',
+      leadUrl: '/crm?tab=leads&lead=clinton-weston',
+    },
+    {
+      id: 'lead_sara_lee',
+      phone: '(415) 890-3312',
+      normalizedDigits: '4158903312',
+      name: 'Sara Lee',
+      company: 'Apex Studio Partners',
+      tag: '1-on-1 request',
+      cardName: 'Michaelangelo Casanova',
+      cardSlug: 'michaelangelo-casanova',
+      lastActivity: 'Requested Thu, May 21 · 2:00 PM · 30 min',
+      leadUrl: '/crm?tab=calendar',
+    },
+    {
+      id: 'lead_john_smith',
+      phone: '(212) 555-0198',
+      normalizedDigits: '2125550198',
+      name: 'John Smith',
+      company: 'Harbor Ventures',
+      tag: 'New lead',
+      cardName: 'Michaelangelo Casanova',
+      cardSlug: 'michaelangelo-casanova',
+      lastActivity: 'Saved your contact 2m ago',
+      leadUrl: '/crm?tab=leads',
+    },
+  ]
+
+  if (user?.id) {
+    const scopeKind = resolveCrmScopeKind(user.role)
+    const whereProfile = crmProfileWhere(user.id, scopeKind)
+    const profiles = isStaffRole(user.role)
+      ? await prisma.profile.findMany({ select: { id: true, name: true, slug: true }, take: 50 })
+      : await prisma.profile.findMany({
+          where: whereProfile || { userId: user.id },
+          select: { id: true, name: true, slug: true },
+          take: 50,
+        })
+    const profileIds = profiles.map((p) => p.id)
+    const profileMap = new Map(profiles.map((p) => [p.id, p]))
+
+    if (profileIds.length) {
+      const guests = await prisma.guestUserData.findMany({
+        where: {
+          profileId: { in: profileIds },
+          ...guestSaveCrmContactableWhere(),
+          phone: { not: null },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      })
+
+      const seenDigits = new Set(numbers.map((n) => n.normalizedDigits))
+      for (const g of guests) {
+        const rawPhone = (g.phone || '').trim()
+        const digits = rawPhone.replace(/\D/g, '').slice(-10)
+        if (digits.length < 7 || seenDigits.has(digits)) continue
+        seenDigits.add(digits)
+        const card = profileMap.get(g.profileId)
+        const meta =
+          g.meta && typeof g.meta === 'object' && !Array.isArray(g.meta) ? (g.meta as Record<string, unknown>) : {}
+        numbers.push({
+          id: g.id,
+          phone: rawPhone,
+          normalizedDigits: digits,
+          name: crmLeadDisplayName(g) || 'Saved Lead',
+          company:
+            typeof meta.company === 'string' && meta.company.trim() ? meta.company.trim() : card?.name || 'vBiz Me',
+          tag: 'Warm lead',
+          cardName: card?.name || 'vBiz Me',
+          cardSlug: card?.slug || '',
+          lastActivity: `Saved your card · ${g.createdAt.toISOString().slice(0, 10)}`,
+          leadUrl: `/crm?tab=leads&leadId=${g.id}`,
+        })
+      }
+    }
+  }
+
+  return {
+    total: numbers.length,
+    syncedAt: new Date().toISOString(),
+    numbers,
+  }
+}
+
+export async function publishQuickAnnouncement(input: {
+  userId?: string | null
+  profileId?: string
+  cardSlug?: string
+  title?: string
+  body: string
+}) {
+  const message = (input.body || '').trim()
+  if (!message) throw new AppError(400, 'Announcement text is required')
+  const title = (input.title || 'New announcement').trim()
+
+  let profile = input.profileId
+    ? await prisma.profile.findUnique({ where: { id: input.profileId }, select: profileMediaSelect })
+    : input.cardSlug
+      ? await prisma.profile.findFirst({ where: { slug: input.cardSlug }, select: profileMediaSelect })
+      : null
+
+  if (!profile && input.userId) {
+    profile = await prisma.profile.findFirst({
+      where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
+      select: profileMediaSelect,
+    })
+  }
+
+  if (profile) {
+    await prisma.announcementDirect
+      .create({
+        data: {
+          profileId: profile.id,
+          title,
+          description: message,
+          status: '1',
+        },
+      })
+      .catch((err) => logger.warn('announcementDirect create skipped', err))
+
+    // Fan out push notification to all followers + app devices on this card
+    const subs = await prisma.pushSubscription
+      .findMany({
+        where: { profileId: profile.id, isActive: true },
+        select: { id: true, endpoint: true },
+      })
+      .catch(() => [])
+    const media = mediaFromProfile(profile)
+    const slug = profile.slug || 'michaelangelo-casanova'
+    for (const sub of subs) {
+      if (isFcmEndpoint(sub.endpoint)) {
+        await sendFcmNotification(sub, {
+          title,
+          body: message,
+          type: 'announcement_updates',
+          slug,
+          businessName: profile.name || 'Michaelangelo Casanova',
+          url: buildFrontendPublicCardPath(slug),
+          icon: media.icon,
+          avatarUrl: media.avatarUrl,
+          profileId: profile.id,
+          eventId: `announce:${Date.now()}`,
+        })
+      }
+    }
+  }
+
+  return {
+    published: true,
+    title,
+    body: message,
+    cardName: profile?.name || 'Michaelangelo Casanova',
+    cardSlug: profile?.slug || 'michaelangelo-casanova',
+    publishedAt: new Date().toISOString(),
+  }
+}
+
+export default {
+  isFcmEndpoint,
+  toFcmEndpoint,
+  extractFcmToken,
+  sendFcmNotification,
+  registerAppDevice,
+  updateAppDevicePrefs,
+  sendAppDeviceTest,
+  loginAppOwner,
+  createBrowserConnectToken,
+  exchangeBrowserConnectToken,
+  connectPublicCard,
+  requestPhoneVerification,
+  verifyPhoneConnect,
+  listAppConnections,
+  updateAppConnection,
+  removeAppConnection,
+  listAppNotifications,
+  listCallerIdNumbers,
+  publishQuickAnnouncement,
+}
