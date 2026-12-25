@@ -23,10 +23,49 @@ test('the alert says which card it is about and how the reader relates to it', (
   assert.equal(owner.initials, 'JD')
   const customer = describeAppAlert({ type: 'offers', title: 'Spring sale', cardName: 'Card B' })
   assert.equal(customer.contextLine, 'Following · Card B')
-  assert.deepEqual(
-    customer.actions.map((a) => a.label),
-    ['See offer', 'Mute card']
-  )
+})
+
+test('every alert has one button, and it only opens the website', () => {
+  const kinds = [
+    'save_contact',
+    'viewer_return',
+    'meeting_alert',
+    'offers',
+    'news',
+    'announcement_updates',
+    'owner_test',
+  ]
+  for (const type of kinds) {
+    for (const recipient of ['owner', 'customer'] as const) {
+      const { data } = buildFcmMessage('t', { type, recipient, title: 'x', body: 'y', profileId: 'p1' }, 'e1', true)
+      assert.equal(data.primaryId, 'open')
+      assert.match(data.primaryLabel, /^Open/)
+      assert.equal('secondaryId' in data, false)
+    }
+  }
+})
+
+test('the button opens the page where the owner answers', () => {
+  const url = (type: string, link: string) =>
+    buildFcmMessage('t', { type, title: 'x', body: 'y', profileId: 'p1', url: link }, 'e1', true).data.url
+  assert.equal(url('meeting_alert', buildOwnerBackofficePath('one_on_one', 'p1')), '/events?profileId=p1')
+  assert.equal(url('save_contact', buildOwnerBackofficePath('card_home', 'p1')), '/vcards/edit/home?cardId=p1')
+  assert.equal(url('save_contact', buildOwnerBackofficePath('contact_notes')), '/?contacts=1&tab=notes')
+  assert.equal(url('offers', '/vCard/a#services'), '/vCard/a#services')
+  const lead = {
+    type: 'save_contact',
+    title: 'Jane Doe became a lead',
+    body: '',
+    url: buildOwnerBackofficePath('leads'),
+  }
+  assert.equal(buildFcmMessage('t', lead, 'e1', true).data.url, '/crm?tab=leads&q=Jane%20Doe')
+})
+
+test('the card photo is sent with owner and customer alerts', () => {
+  const icon = 'https://cdn.example/photo.jpg'
+  for (const type of ['save_contact', 'offers']) {
+    assert.equal(buildFcmMessage('t', { type, title: 'x', body: 'y', icon }, 'e1', true).data.cardIcon, icon)
+  }
 })
 
 test('the lock screen never shows the person', () => {

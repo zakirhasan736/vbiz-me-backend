@@ -5,18 +5,21 @@ import { buildFrontendPublicCardPath } from '../constants/frontendPublicCardPath
 import { isStaffRole } from '../constants/userRole'
 import AppError from '../error/AppError'
 import {
+  appAlertActions,
+  appAlertUrl,
   describeAppAlert,
   mergeInboxRows,
-  type AppAlertAction,
   type AppAlertCategory,
   type AppAlertRecipient,
 } from '../utils/appAlert'
 import authUtils from '../utils/auth.utils'
-import { crmLeadDisplayName, guestSaveCrmContactableWhere } from '../utils/crmLeadOrigin'
+import { toCallerLead, uniqueCallerLeads } from '../utils/callerLead'
+import { crmLeadDisplayName } from '../utils/crmLeadOrigin'
 import { crmProfileWhere, resolveCrmScopeKind } from '../utils/crmScope'
 import logger from '../utils/logger'
 import { prisma } from '../utils/prisma'
 import { retryOnUniqueConflict } from '../utils/prismaErrors'
+import { buildPublicCardPathWithTab } from '../utils/pushAreaDeepLink'
 import { directCardOwnerId, resolveStoredAudience } from '../utils/pushAudience'
 import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
 import type { PushPayload, SnakeCasePreferences } from './push.service'
@@ -121,7 +124,7 @@ export function buildFcmMessage(token: string, payload: PushPayload, eventId: st
   const alert = describeAppAlert({ ...payload, type: String(payload.type || ''), cardName })
   const channel = resolveAppChannel(alert.category, alert.recipient)
   const icon = payload.icon || payload.avatarUrl || ''
-  const [primary, secondary] = alert.actions
+  const [primary] = alert.actions
   const thread = payload.slug || payload.profileId || 'vbizme'
   return {
     token,
@@ -141,18 +144,17 @@ export function buildFcmMessage(token: string, payload: PushPayload, eventId: st
       // FCM allows 4 KB in total.
       cardIcon: icon.length <= 1200 ? icon : '',
       profileId: String(payload.profileId || payload.profile_id || ''),
-      url: String(payload.url || '/'),
+      url: appAlertUrl({ ...payload, ...alert, type: undefined }),
       lockTitle: clip(cardName, 80),
       lockBody: alert.lockText,
       isPublic: alert.isPublic ? '1' : '0',
       initials: alert.initials,
       avatarBg: alert.colors.bg,
       avatarFg: alert.colors.fg,
-      primaryId: primary?.id || '',
-      primaryLabel: primary?.label || '',
-      secondaryId: secondary?.id || '',
-      secondaryLabel: secondary?.label || '',
+      primaryId: primary.id,
+      primaryLabel: primary.label,
       sentAt: String(Date.now()),
+      ...(ownAlerts && alert.recipient === 'owner' && payload.callerLead ? { callerLead: payload.callerLead } : {}),
     },
     android: {
       priority: 'HIGH' as const,
@@ -274,10 +276,6 @@ export async function sendFcmNotification(
           .catch(() => null)
   const message = buildFcmMessage(fcmToken, payload, String(eventId), drawsOwnAlerts(device?.browser, device?.platform))
   const { data } = message
-  const actions: AppAlertAction[] = [
-    { id: data.primaryId as AppAlertAction['id'], label: data.primaryLabel, kind: 'primary' },
-    { id: data.secondaryId as AppAlertAction['id'], label: data.secondaryLabel, kind: 'secondary' },
-  ]
 
   const item: AppNotificationItem = {
     id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -294,10 +292,10 @@ export async function sendFcmNotification(
     cardSlug: payload.slug || '',
     cardIcon: payload.icon || payload.avatarUrl,
     profileId: payload.profileId || payload.profile_id,
-    url: payload.url || '/',
+    url: data.url,
     createdAt: new Date().toISOString(),
     read: false,
-    actions,
+    actions: appAlertActions(data.category, data.recipient),
   }
 
   const existing = deviceNotifHistory.get(fcmToken) || []
@@ -717,6 +715,16 @@ export async function exchangeBrowserConnectToken(input: {
 
   let pausedBrowserSubscriptions = 0
   if (input.deviceToken) {
+    const endpointHash = hashEndpoint(toFcmEndpoint(input.deviceToken))
+    const managedCards = await prisma.profile.findMany({
+      where: { OR: [{ userId: row.userId }, { companyUserId: row.userId }] },
+      select: { id: true },
+    })
+    const managedIds = managedCards.map((card) => card.id)
+    // Logging in again must not switch cards back on. After "Disconnect this phone" everything is off, so start fresh.
+    const stillConnected = await prisma.pushSubscription.count({
+      where: { endpointHash, audience: 'owner', isActive: true, profileId: { in: managedIds } },
+    })
     const reg = await registerAppDevice({
       token: input.deviceToken,
       ...input.build,
@@ -724,25 +732,21 @@ export async function exchangeBrowserConnectToken(input: {
       userId: row.userId,
       browserEndpoint: input.browserEndpoint || row.browserEndpoint,
       pauseBrowserPush: true,
-      reactivate: true,
+      reactivate: stillConnected === 0,
     })
     // The phone may have belonged to another account: stop that account's owner alerts here.
     await prisma.pushSubscription.updateMany({
       where: {
-        endpointHash: hashEndpoint(reg.endpoint),
+        endpointHash,
         audience: 'owner',
-        profileId: { notIn: reg.registeredCards.map((card) => card.id) },
+        profileId: { notIn: managedIds },
       },
       data: { isActive: false },
     })
     pausedBrowserSubscriptions = reg.pausedBrowserSubscriptions
   }
 
-  const cards = await prisma.profile.findMany({
-    where: { OR: [{ userId: row.userId }, { companyUserId: row.userId }] },
-    select: profileMediaSelect,
-    take: 30,
-  })
+  const { ownerCards } = await listAppConnections({ deviceToken: input.deviceToken, userId: row.userId })
 
   return {
     userId: row.userId,
@@ -751,15 +755,7 @@ export async function exchangeBrowserConnectToken(input: {
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
     pausedBrowserSubscriptions,
-    cards: cards.map((card) => ({
-      id: card.id,
-      slug: card.slug,
-      name: card.name,
-      designation: card.designation,
-      companyName: card.companyName,
-      icon: mediaFromProfile(card).icon,
-      role: 'owner' as const,
-    })),
+    cards: ownerCards,
   }
 }
 
@@ -903,9 +899,11 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
       where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
       select: profileMediaSelect,
       orderBy: { updatedAt: 'desc' },
-      take: 30,
+      take: 200,
     })
-    for (const p of profiles) {
+    // Their own cards first. A member's card stays off until it is switched on here.
+    const isOwn = (card: (typeof profiles)[number]) => directCardOwnerId(card) === input.userId
+    for (const p of [...profiles.filter(isOwn), ...profiles.filter((card) => !isOwn(card))]) {
       seenProfileIds.add(p.id)
       ownerCards.push({
         id: `conn_owner_${p.id}`,
@@ -916,7 +914,7 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
         companyName: p.companyName || 'vBiz Me',
         icon: mediaFromProfile(p).icon,
         role: 'owner',
-        muted: false,
+        muted: !isOwn(p),
       })
     }
   }
@@ -929,17 +927,20 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
         profile: { select: profileMediaSelect },
       },
       orderBy: { updatedAt: 'desc' },
-      take: 40,
+      take: 300,
     })
     for (const s of subs) {
       if (!s.profile) continue
       const ownedCard = ownerCards.find((c) => c.profileId === s.profileId)
       if (ownedCard) {
         ownedCard.id = s.id
-        ownedCard.muted = !s.isActive
+        // Following a member's card as a customer does not switch its owner alerts on.
+        ownedCard.muted = s.audience === 'owner' ? !s.isActive : ownedCard.muted
         continue
       }
       if (seenProfileIds.has(s.profile.id)) continue
+      // Left over from another account that used this phone.
+      if (input.userId && s.audience === 'owner') continue
       seenProfileIds.add(s.profile.id)
       const item = {
         id: s.id,
@@ -977,11 +978,71 @@ async function requireDeviceConnection(id: string, deviceToken?: string) {
   return existing
 }
 
+/**
+ * The on/off switch of a card this account manages. A member's card has no row on the corporate owner's phone
+ * until they use the switch, so it is saved here instead of answering "not connected".
+ */
+async function saveManagedCardSwitch(
+  id: string,
+  input: { deviceToken?: string; userId?: string | null; muted?: boolean }
+) {
+  if (typeof input.muted !== 'boolean' || !input.deviceToken?.trim()) return null
+  const endpoint = toFcmEndpoint(input.deviceToken)
+  const endpointHash = hashEndpoint(endpoint)
+  const row = await prisma.pushSubscription.findFirst({
+    where: { endpointHash, OR: [{ id }, { profileId: id.replace(/^conn_owner_/, '') }] },
+  })
+  if (row?.audience === 'owner') return row
+  if (!input.userId) {
+    if (id.startsWith('conn_owner_')) throw new AppError(401, 'Log in to Back Office again')
+    return null
+  }
+  const card = await prisma.profile.findFirst({
+    where: {
+      id: row?.profileId || id.replace(/^conn_owner_/, ''),
+      OR: [{ userId: input.userId }, { companyUserId: input.userId }],
+    },
+    select: { id: true },
+  })
+  if (!card) return null
+  const latest = await prisma.pushSubscription.findFirst({
+    where: { endpointHash },
+    orderBy: { updatedAt: 'desc' },
+    select: { browser: true, platform: true },
+  })
+  return retryOnUniqueConflict(() =>
+    prisma.pushSubscription.upsert({
+      where: { profileId_endpointHash: { profileId: card.id, endpointHash } },
+      create: {
+        profileId: card.id,
+        endpoint,
+        endpointHash,
+        p256dh: 'fcm_native_device',
+        auth: 'fcm_native_auth',
+        browser: latest?.browser,
+        platform: latest?.platform || 'android',
+        audience: 'owner',
+        isActive: !input.muted,
+        lastUsedAt: new Date(),
+        preferences: { create: {} },
+      },
+      update: { audience: 'owner', isActive: !input.muted },
+    })
+  )
+}
+
 export async function updateAppConnection(
   connectionId: string,
-  input: { deviceToken?: string; muted?: boolean; preferences?: Partial<SnakeCasePreferences> }
+  input: {
+    deviceToken?: string
+    userId?: string | null
+    muted?: boolean
+    preferences?: Partial<SnakeCasePreferences>
+  }
 ) {
-  const existing = await requireDeviceConnection(connectionId, input.deviceToken)
+  const existing =
+    (await saveManagedCardSwitch(connectionId, input)) ??
+    (await requireDeviceConnection(connectionId, input.deviceToken))
   const { id } = existing
 
   if (typeof input.muted === 'boolean') {
@@ -1061,13 +1122,22 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
   }
 
   if (input.userId) {
-    const owned = await prisma.profile.findMany({
+    const managed = await prisma.profile.findMany({
       where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
-      select: { id: true, name: true, slug: true, companyName: true },
-      take: 25,
+      select: profileMediaSelect,
+      take: 200,
     })
+    // The inbox lists the cards that are switched on for this phone.
+    const switches = fcmToken
+      ? await prisma.pushSubscription.findMany({
+          where: { endpointHash: hashEndpoint(toFcmEndpoint(fcmToken)), audience: 'owner' },
+          select: { profileId: true, isActive: true },
+        })
+      : []
+    const switchedOn = new Map(switches.map((row) => [row.profileId, row.isActive]))
+    const owned = managed.filter((card) => switchedOn.get(card.id) ?? directCardOwnerId(card) === input.userId)
     const profileIds = owned.map((p) => p.id)
-    const profileById = new Map(owned.map((p) => [p.id, p]))
+    const profileById = new Map(owned.map((p) => [p.id, { ...p, icon: mediaFromProfile(p).icon }]))
 
     if (profileIds.length) {
       const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000)
@@ -1145,16 +1215,14 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           lockBody: 'New lead',
           cardName,
           cardSlug: card?.slug || '',
+          cardIcon: card?.icon,
           profileId: g.profileId,
           leadName,
           leadPhone: g.phone || undefined,
-          url: `/crm?tab=leads&leadId=${g.id}`,
+          url: `/crm?tab=leads&q=${encodeURIComponent(g.email || leadName)}`,
           createdAt: g.createdAt.toISOString(),
           read: false,
-          actions: [
-            { id: 'open_lead', label: 'Open lead', kind: 'primary' },
-            { id: 'call_back', label: 'Call back', kind: 'secondary' },
-          ],
+          actions: appAlertActions('lead', 'owner'),
         })
       }
 
@@ -1175,19 +1243,14 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           lockBody: '1-on-1 request',
           cardName,
           cardSlug: card?.slug || '',
+          cardIcon: card?.icon,
           profileId: r.profileId,
           leadName: r.guestName,
           leadPhone: r.guestPhone || undefined,
-          url: buildOwnerBackofficePath('one_on_one', r.profileId),
+          url: `/events?profileId=${encodeURIComponent(r.profileId)}`,
           createdAt: r.createdAt.toISOString(),
           read: r.status !== 'open',
-          actions: [
-            {
-              id: 'open_request',
-              label: r.status === 'open' ? 'Propose times' : 'Open request',
-              kind: 'primary',
-            },
-          ],
+          actions: appAlertActions('meeting', 'owner'),
         })
       }
 
@@ -1213,19 +1276,17 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           lockBody: 'New note on your card',
           cardName,
           cardSlug: card?.slug || '',
+          cardIcon: card?.icon,
           profileId: n.profileId,
-          url: '/?contacts=1&tab=notes',
+          url: buildOwnerBackofficePath('contact_notes'),
           createdAt: n.createdAt.toISOString(),
           read: false,
-          actions: [
-            { id: 'reply_note', label: 'Reply', kind: 'primary' },
-            { id: 'open_note', label: 'Open note', kind: 'secondary' },
-          ],
+          actions: appAlertActions('note', 'owner'),
         })
       }
 
       for (const w of recentWishes) {
-        const card = w.profileId ? profileById.get(w.profileId) : owned[0]
+        const card = profileById.get(w.profileId || owned[0].id)
         const cardName = card?.name || 'vBiz Me Card'
         const isDelivered = Boolean(w.reminderSentAt)
         dbItems.push({
@@ -1243,11 +1304,12 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           lockBody: 'Wish & Outreach',
           cardName,
           cardSlug: card?.slug || '',
+          cardIcon: card?.icon,
           profileId: w.profileId || undefined,
-          url: '/crm?tab=wish',
+          url: buildOwnerBackofficePath('wish'),
           createdAt: w.createdAt.toISOString(),
           read: false,
-          actions: [{ id: 'open_wish', label: 'Open wish', kind: 'primary' }],
+          actions: appAlertActions('wish', 'owner'),
         })
       }
     }
@@ -1260,13 +1322,15 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
     const followerSubs = await prisma.pushSubscription
       .findMany({
         where: { endpointHash, isActive: true, audience: 'follower' },
-        select: { profileId: true, profile: { select: { id: true, name: true, slug: true, companyName: true } } },
-        take: 25,
+        select: { profileId: true, profile: { select: profileMediaSelect } },
+        take: 100,
       })
       .catch(() => [])
 
     const followedIds = followerSubs.map((s) => s.profileId)
-    const followedById = new Map(followerSubs.map((s) => [s.profileId, s.profile]))
+    const followedById = new Map(
+      followerSubs.map((s) => [s.profileId, { ...s.profile, icon: mediaFromProfile(s.profile).icon }])
+    )
     if (followedIds.length) {
       const announcements = await prisma.announcementDirect
         .findMany({
@@ -1295,14 +1359,12 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           lockBody: 'New announcement',
           cardName,
           cardSlug: slug,
+          cardIcon: card?.icon,
           profileId: a.profileId,
-          url: buildFrontendPublicCardPath(slug),
+          url: buildPublicCardPathWithTab(slug, 'announcement') || '/',
           createdAt: a.createdAt.toISOString(),
           read: false,
-          actions: [
-            { id: 'open_card', label: 'Open card', kind: 'primary' },
-            { id: 'mute_card', label: 'Mute card', kind: 'secondary' },
-          ],
+          actions: appAlertActions('announcement', 'customer'),
         })
       }
 
@@ -1346,14 +1408,12 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           lockBody: 'New reply on card',
           cardName,
           cardSlug: slug,
+          cardIcon: card?.icon,
           profileId: n.profileId,
           url: buildFrontendPublicCardPath(slug),
           createdAt: n.updatedAt.toISOString(),
           read: false,
-          actions: [
-            { id: 'open_card', label: 'View reply', kind: 'primary' },
-            { id: 'dismiss', label: 'Dismiss', kind: 'secondary' },
-          ],
+          actions: appAlertActions('note', 'customer'),
         })
       }
 
@@ -1396,14 +1456,12 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           lockBody: '1-on-1 update',
           cardName,
           cardSlug: slug,
+          cardIcon: card?.icon,
           profileId: reqRow.profileId,
           url: `/1-on-1/${reqRow.id}`,
           createdAt: reqRow.updatedAt.toISOString(),
           read: false,
-          actions: [
-            { id: 'open_1on1', label: 'Open 1-on-1', kind: 'primary' },
-            { id: 'dismiss', label: 'Dismiss', kind: 'secondary' },
-          ],
+          actions: appAlertActions('meeting', 'customer'),
         })
       }
     }
@@ -1417,75 +1475,34 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
   }
 }
 
-export async function listCallerIdNumbers(user?: { id: string; role: string } | null) {
-  const numbers: Array<{
-    id: string
-    phone: string
-    normalizedDigits: string
-    name: string
-    company: string
-    tag: string
-    cardName: string
-    cardSlug: string
-    lastActivity: string
-    leadUrl: string
-  }> = []
+/** Most recent leads kept on one phone. */
+const CALLER_LEADS_MAX = 5000
 
-  if (user?.id) {
-    const scopeKind = resolveCrmScopeKind(user.role)
-    const whereProfile = crmProfileWhere(user.id, scopeKind)
-    const profiles = isStaffRole(user.role)
-      ? await prisma.profile.findMany({ select: { id: true, name: true, slug: true }, take: 50 })
-      : await prisma.profile.findMany({
-          where: whereProfile || { userId: user.id },
-          select: { id: true, name: true, slug: true },
-          take: 50,
-        })
-    const profileIds = profiles.map((p) => p.id)
-    const profileMap = new Map(profiles.map((p) => [p.id, p]))
-
-    if (profileIds.length) {
-      const guests = await prisma.guestUserData.findMany({
-        where: {
-          profileId: { in: profileIds },
-          ...guestSaveCrmContactableWhere(),
-          phone: { not: null },
-        },
+/** CRM leads with a phone number, from the cards linked to this account. */
+export async function listCallerIdNumbers(user: { id: string; role: string }) {
+  // Staff can open every card in the CRM, but their phone only recognises leads of their own cards.
+  const ownCards = { OR: [{ userId: user.id }, { companyUserId: user.id }] }
+  const cards = await prisma.profile.findMany({
+    where: (isStaffRole(user.role) ? null : crmProfileWhere(user.id, resolveCrmScopeKind(user.role))) || ownCards,
+    select: {
+      id: true,
+      name: true,
+      slug: true,
+      countryCode: true,
+      addresses: { select: { country: true }, take: 1 },
+    },
+  })
+  const cardById = new Map(cards.map((card) => [card.id, card]))
+  const leads = cards.length
+    ? await prisma.guestUserData.findMany({
+        where: { profileId: { in: [...cardById.keys()] }, AND: [{ phone: { not: null } }, { NOT: { phone: '' } }] },
+        select: { id: true, profileId: true, fullName: true, email: true, phone: true, meta: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
-        take: 200,
+        take: CALLER_LEADS_MAX,
       })
-
-      const seenDigits = new Set<string>()
-      for (const g of guests) {
-        const rawPhone = (g.phone || '').trim()
-        const digits = rawPhone.replace(/\D/g, '').slice(-10)
-        if (digits.length < 7 || seenDigits.has(digits)) continue
-        seenDigits.add(digits)
-        const card = profileMap.get(g.profileId)
-        const meta =
-          g.meta && typeof g.meta === 'object' && !Array.isArray(g.meta) ? (g.meta as Record<string, unknown>) : {}
-        numbers.push({
-          id: g.id,
-          phone: rawPhone,
-          normalizedDigits: digits,
-          name: crmLeadDisplayName(g) || 'Saved Lead',
-          company:
-            typeof meta.company === 'string' && meta.company.trim() ? meta.company.trim() : card?.name || 'vBiz Me',
-          tag: 'Warm lead',
-          cardName: card?.name || 'vBiz Me',
-          cardSlug: card?.slug || '',
-          lastActivity: `Saved your card · ${g.createdAt.toISOString().slice(0, 10)}`,
-          leadUrl: `/crm?tab=leads&leadId=${g.id}`,
-        })
-      }
-    }
-  }
-
-  return {
-    total: numbers.length,
-    syncedAt: new Date().toISOString(),
-    numbers,
-  }
+    : []
+  const numbers = uniqueCallerLeads(leads.map((lead) => toCallerLead(lead, cardById.get(lead.profileId))))
+  return { total: numbers.length, syncedAt: new Date().toISOString(), numbers }
 }
 
 export async function publishQuickAnnouncement(input: {
@@ -1541,7 +1558,7 @@ export async function publishQuickAnnouncement(input: {
       slug,
       businessName: profile.name || 'vBiz Me card',
       recipient: sub.audience === 'owner' ? 'owner' : 'customer',
-      url: slug ? buildFrontendPublicCardPath(slug) : '/',
+      url: buildPublicCardPathWithTab(slug, 'announcement') || '/',
       icon: media.icon,
       avatarUrl: media.avatarUrl,
       profileId: profile.id,

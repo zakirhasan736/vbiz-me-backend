@@ -98,7 +98,7 @@ export type NotifyExactCardOwnerOpts = {
   eventKey?: string
   /** When true, announcement service also fans push via sendPush meta. Prefer explicit push below. */
   sendPushViaAnnouncement?: boolean
-  push?: Pick<PushPayload, 'title' | 'body' | 'type' | 'url' | 'eventId'>
+  push?: Pick<PushPayload, 'title' | 'body' | 'type' | 'url' | 'eventId' | 'callerLead'>
   /** Email the exact card owner (Zoho when configured). */
   sendEmail?: boolean
   emailSubject?: string
@@ -230,6 +230,7 @@ export async function notifyExactCardOwnerInbox(opts: NotifyExactCardOwnerOpts):
         url: opts.push.url || opts.href || buildOwnerBackofficePath('calendar'),
         // Same event → same notification tag on the device (a repeat replaces, never stacks).
         eventId: opts.push.eventId || eventKey,
+        callerLead: opts.push.callerLead,
       }
       // Web Push + SW: delivers after first Allow even when backoffice/card tab is closed.
       // Hit the event card plus every card the direct owner or corporate parent personally

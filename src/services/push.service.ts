@@ -19,6 +19,7 @@ import {
   isServerSidePushRejection,
   normalizeVapidSubject,
   ownerDeviceCardWhere,
+  phoneChoseCard,
   resolveStoredAudience,
   skipsPublicProfileGate,
   staffAdminAllowsBrowserPush,
@@ -68,6 +69,8 @@ export type PushPayload = {
   cardName?: string
   /** Phone app only: is the reader this card's owner or one of its customers? */
   recipient?: AppAlertRecipient
+  /** Phone app only, owners only: lets the phone recognise this lead's calls (`callerLeadForPush`). */
+  callerLead?: string
 }
 
 const PREFERENCE_FIELD: Record<PushPreferenceKey, keyof PushNotificationPreference> = {
@@ -883,6 +886,7 @@ const sendToProfile = async (
         if (blocked.size) {
           for (let index = subscriptions.length - 1; index >= 0; index -= 1) {
             const sub = subscriptions[index]
+            if (phoneChoseCard(sub, profileId)) continue
             if (sub.audience === 'owner' && blocked.has(sub.endpointHash)) subscriptions.splice(index, 1)
           }
         }

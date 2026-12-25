@@ -14,6 +14,7 @@ import {
   mergeAnnouncementPushProfiles,
   normalizeVapidSubject,
   ownerDeviceCardWhere,
+  phoneChoseCard,
   resolveStoredAudience,
   skipsPublicProfileGate,
   staffAdminAllowsBrowserPush,
@@ -220,6 +221,14 @@ describe('push delivery: iPhone and shared-phone fixes', () => {
       ]
     )
     assert.deepEqual([...blocked].sort(), ['corp-laptop', 'stale-corp-row'])
+  })
+
+  it("lets a corporate owner's phone receive a member card only when it was switched on for that card", () => {
+    const row = { profileId: 'member-card', endpoint: 'fcm:phone', audience: 'owner' }
+    assert.equal(phoneChoseCard(row, 'member-card'), true)
+    assert.equal(phoneChoseCard({ ...row, profileId: 'corporate-card' }, 'member-card'), false)
+    assert.equal(phoneChoseCard({ ...row, endpoint: 'https://push.example/browser' }, 'member-card'), false)
+    assert.equal(phoneChoseCard({ ...row, audience: 'follower' }, 'member-card'), false)
   })
 
   it('does not switch devices off when Apple rejects our own signature', () => {

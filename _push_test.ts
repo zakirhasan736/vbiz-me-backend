@@ -28,7 +28,7 @@ async function accessToken() {
   })
   return ((await res.json()) as { access_token: string }).access_token
 }
-const icon = 'https://picsum.photos/id/64/200/200'
+const icon = 'https://picsum.photos/id/64/300/300'
 const samples: Record<string, any> = {
   lead: {
     type: 'save_contact',
@@ -39,6 +39,7 @@ const samples: Record<string, any> = {
     profileId: 'pa',
     slug: 'card-a',
     url: '/crm?tab=leads',
+    icon,
   },
   note: {
     type: 'save_contact',
@@ -49,6 +50,7 @@ const samples: Record<string, any> = {
     profileId: 'pa',
     slug: 'card-a',
     url: '/?contacts=1&tab=notes',
+    icon,
   },
   offer: {
     type: 'offers',
@@ -69,7 +71,8 @@ const samples: Record<string, any> = {
     cardName: 'Card C',
     profileId: 'pc',
     slug: 'card-c',
-    url: '/crm?tab=calendar',
+    url: '/vcards/edit/home/pc',
+    icon: 'https://picsum.photos/id/91/300/300',
   },
 }
 async function main() {

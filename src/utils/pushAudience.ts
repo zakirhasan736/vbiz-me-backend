@@ -213,6 +213,14 @@ export function userMatchesSpecificAnnouncement(input: {
   return Boolean(email && targetEmails.includes(email))
 }
 
+/**
+ * A corporate owner's phone gets a member card's alerts only after switching that card on in the app.
+ * The switch is the only thing that saves such a row for the app, so an active one is that choice.
+ */
+export function phoneChoseCard(sub: { profileId: string; endpoint: string; audience: string }, profileId: string) {
+  return sub.audience === 'owner' && sub.profileId === profileId && sub.endpoint.startsWith('fcm:')
+}
+
 type OwnerDeviceRow = { endpointHash: string; updatedAt: Date }
 
 /**

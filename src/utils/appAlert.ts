@@ -20,7 +20,8 @@ export type AppAlertCategory =
 /** `owner` = about a card this person manages. `customer` = from a card this person follows. */
 export type AppAlertRecipient = 'owner' | 'customer'
 
-export type AppAlertAction = { id: 'open' | 'call' | 'mute' | 'later'; label: string; kind: 'primary' | 'secondary' }
+/** Every alert has one button. Answering happens on the website. */
+export type AppAlertAction = { id: 'open'; label: string; kind: 'primary' }
 
 type AlertCopy = { type?: string; title?: string; body?: string; url?: string }
 
@@ -72,34 +73,40 @@ const COLORS: Record<AppAlertCategory, { bg: string; fg: string }> = {
   test: { bg: '#000000', fg: '#EAC47B' },
 }
 
-const open = (label: string): AppAlertAction => ({ id: 'open', label, kind: 'primary' })
-const LATER: AppAlertAction = { id: 'later', label: 'Later', kind: 'secondary' }
-const CALL: AppAlertAction = { id: 'call', label: 'Call back', kind: 'secondary' }
-const MUTE: AppAlertAction = { id: 'mute', label: 'Mute card', kind: 'secondary' }
+const OPEN_LABELS: Record<AppAlertCategory, string> = {
+  lead: 'Open lead',
+  returning: 'Open contact',
+  meeting: 'Open request',
+  note: 'Open note',
+  wish: 'Open wish',
+  offer: 'Open offer',
+  post: 'Open post',
+  card_update: 'Open card',
+  announcement: 'Open announcement',
+  vbizme: 'Open',
+  test: 'Open',
+}
 
 export function appAlertActions(category: AppAlertCategory, recipient: AppAlertRecipient): AppAlertAction[] {
   const customer = recipient === 'customer'
-  switch (category) {
-    case 'lead':
-      return [open('Open lead'), CALL]
-    case 'returning':
-      return [open('Open contact'), CALL]
-    case 'meeting':
-      return [open(customer ? 'View meeting' : 'Open request'), LATER]
-    case 'note':
-      return [open(customer ? 'Read reply' : 'Open note'), LATER]
-    case 'wish':
-      return [open('Open wish'), LATER]
-    case 'offer':
-      return [open('See offer'), MUTE]
-    case 'post':
-      return [open('Read post'), MUTE]
-    case 'card_update':
-    case 'announcement':
-      return [open('Open card'), customer ? MUTE : LATER]
-    default:
-      return [open('Open'), LATER]
-  }
+  const label =
+    customer && category === 'meeting'
+      ? 'Open 1-on-1'
+      : customer && category === 'note'
+        ? 'Open reply'
+        : OPEN_LABELS[category]
+  return [{ id: 'open', label, kind: 'primary' }]
+}
+
+/** The website page an alert opens. Browser alerts keep their own links. */
+export function appAlertUrl(alert: AlertCopy & { category: AppAlertCategory; recipient: AppAlertRecipient }) {
+  const url = alert.url || '/'
+  const person = url === '/crm?tab=leads' ? personInAlert(alert.title, alert.body) : null
+  if (person) return `${url}&q=${encodeURIComponent(person)}`
+  const editorCard = url.match(/^\/vcards\/edit\/home\/([^/?#]+)$/)?.[1]
+  if (!editorCard || alert.recipient !== 'owner') return url
+  // 1-on-1 requests are answered on the Events page. The editor needs `cardId`, or it falls back to the card list.
+  return alert.category === 'meeting' ? `/events?profileId=${editorCard}` : `/vcards/edit/home?cardId=${editorCard}`
 }
 
 /** Shown while the phone is locked: what happened, never a customer's name or message. */

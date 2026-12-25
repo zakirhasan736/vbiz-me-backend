@@ -2,6 +2,7 @@ import { Request } from 'express'
 import jwt from 'jsonwebtoken'
 import config from '../configs/config'
 import { toApiRole } from '../constants/userRole'
+import AppError from '../error/AppError'
 import appPushService from '../services/appPush.service'
 import catchAsyncError from '../utils/catchAsyncError'
 import { prisma } from '../utils/prisma'
@@ -217,8 +218,10 @@ const listConnections = catchAsyncError(async (req, res) => {
 })
 
 const updateConnection = catchAsyncError(async (req, res) => {
+  const user = await resolveOptionalUser(req)
   const body = (req.body || {}) as Record<string, unknown>
   const data = await appPushService.updateAppConnection(param(req.params.id), {
+    userId: user?.id ?? null,
     deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
     muted: typeof body.muted === 'boolean' ? body.muted : undefined,
     preferences:
@@ -266,6 +269,8 @@ const listNotifications = catchAsyncError(async (req, res) => {
 
 const listCallerIdNumbers = catchAsyncError(async (req, res) => {
   const user = await resolveOptionalUser(req)
+  // Not an empty list: the phone would delete the leads it already recognises.
+  if (!user) throw new AppError(401, 'Log in to Back Office to identify callers')
   const data = await appPushService.listCallerIdNumbers(user)
   sendResponse(res, {
     success: true,

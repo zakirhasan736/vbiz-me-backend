@@ -18,6 +18,7 @@ import AppError from '../error/AppError'
 import { readAboutMeGallery, toPublicGalleryLink } from '../utils/aboutMeGallery'
 import { readAboutMeFeaturedMediaUrl, readAboutMeMediaFocusY } from '../utils/aboutMeMediaFocus'
 import { PUBLIC_ATTACHMENT_KIND_ALIASES, sameMediaUrl, scoreAttachmentTypeName } from '../utils/attachmentTypeMatch'
+import { callerLeadForPush, toCallerLead } from '../utils/callerLead'
 import { publicReadableWhere, publicVisibleWhere, slugEquals } from '../utils/cardStatus'
 import { isCorporateEditUnlockedCard } from '../utils/corporateSiblingSync'
 import {
@@ -2452,6 +2453,11 @@ const getPublicCards = async (query: {
   return payload
 }
 
+const callerLeadPush = (...args: Parameters<typeof toCallerLead>) => {
+  const lead = toCallerLead(...args)
+  return lead ? callerLeadForPush(lead) : undefined
+}
+
 const saveGuestUser = async (
   input: {
     full_name?: string
@@ -2626,6 +2632,7 @@ const saveGuestUser = async (
             body: `${displayName} shared their contact details through ${cardName}. Open vBiz Me to follow up.`,
             type: 'save_contact',
             url: buildOwnerBackofficePath('leads'),
+            callerLead: callerLeadPush(updated, profile),
           },
         })
         .catch((error) => logger.error('Owner contact-save upgrade notify failed', { profileId: profile.id, error }))
@@ -2651,7 +2658,10 @@ const saveGuestUser = async (
             ...(updated.email?.trim() ? [{ label: 'Email', value: updated.email.trim() }] : []),
             ...(updated.phone?.trim() ? [{ label: 'Phone', value: updated.phone.trim() }] : []),
           ],
-          push: savedContactAgainPush({ displayName, cardName, url: area }),
+          push: {
+            ...savedContactAgainPush({ displayName, cardName, url: area }),
+            callerLead: callerLeadPush(updated, profile),
+          },
         })
         .catch((error) => logger.error('Owner repeat contact-save notify failed', { profileId: profile.id, error }))
     }
@@ -2727,13 +2737,16 @@ const saveGuestUser = async (
         ...(email?.trim() ? [{ label: 'Email', value: email.trim() }] : []),
         ...(phone?.trim() ? [{ label: 'Phone', value: phone.trim() }] : []),
       ],
-      push: savedContactPush({
-        qualifiedLead,
-        named: isRealGuestFullName(guestFields.fullName || ''),
-        displayName,
-        cardName,
-        url: ownerArea,
-      }),
+      push: {
+        ...savedContactPush({
+          qualifiedLead,
+          named: isRealGuestFullName(guestFields.fullName || ''),
+          displayName,
+          cardName,
+          url: ownerArea,
+        }),
+        callerLead: callerLeadPush(row, profile),
+      },
     })
     .catch((error) => logger.error('Owner contact-save inbox notify failed', { profileId: profile.id, error }))
   // No text for a contact save (push + email + inbox only). Texts: 1-on-1, Wish & Outreach, returning customers.
