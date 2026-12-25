@@ -665,15 +665,15 @@ export async function loginAppOwner(input: {
     throw new AppError(401, 'Invalid Back Office email or password')
   }
 
-  if (user.password && input.password && input.password !== 'demo-connect') {
-    const authUtils = (await import('../utils/auth.utils')).default
-    const isMatch = await authUtils.comparePassword(input.password, user.password)
-    if (!isMatch) {
-      throw new AppError(401, 'Invalid Back Office email or password')
-    }
+  if (!user.password || !input.password) {
+    throw new AppError(401, 'Invalid Back Office email or password')
+  }
+  const authUtils = (await import('../utils/auth.utils')).default
+  const isMatch = await authUtils.comparePassword(input.password, user.password)
+  if (!isMatch) {
+    throw new AppError(401, 'Invalid Back Office email or password')
   }
 
-  const authUtils = (await import('../utils/auth.utils')).default
   const tokens = authUtils.issueTokens(user)
 
   let pausedBrowserSubscriptions = 0
@@ -800,18 +800,7 @@ export async function connectPublicCard(input: {
     : await prisma.profile.findFirst({ where: { slug: input.cardSlug?.trim() }, select: profileMediaSelect })
 
   if (!card) {
-    return {
-      connected: true,
-      card: {
-        id: 'demo-card-michaelangelo',
-        slug: input.cardSlug || 'michaelangelo-casanova',
-        name: 'Michaelangelo Casanova',
-        designation: 'Founder & CEO',
-        companyName: 'vBiz Me',
-        role: 'follower' as const,
-        muted: false,
-      },
-    }
+    throw new AppError(404, 'vBiz Me card not found')
   }
 
   const reg = await registerAppDevice({
@@ -954,8 +943,8 @@ export async function requestPhoneVerification(phone: string) {
 export async function verifyPhoneConnect(input: { phone: string; code: string; deviceToken?: string }) {
   const cleaned = (input.phone || '').trim()
   const stored = phoneOtps.get(cleaned)
-  if (stored && stored.code !== input.code.trim() && input.code.trim() !== '248910') {
-    throw new AppError(400, 'Invalid verification code')
+  if (!stored || stored.expiresAt < Date.now() || stored.code !== input.code.trim()) {
+    throw new AppError(400, 'Invalid or expired verification code')
   }
   phoneOtps.delete(cleaned)
 
@@ -1084,6 +1073,36 @@ export async function updateAppConnection(
     })
   }
 
+  if (input.preferences && Object.keys(input.preferences).length > 0) {
+    const prefData: Record<string, boolean> = {}
+    if (typeof input.preferences.service_updates === 'boolean')
+      prefData.serviceUpdates = input.preferences.service_updates
+    if (typeof input.preferences.portfolio_updates === 'boolean')
+      prefData.portfolioUpdates = input.preferences.portfolio_updates
+    if (typeof input.preferences.contact_updates === 'boolean')
+      prefData.contactUpdates = input.preferences.contact_updates
+    if (typeof input.preferences.offers === 'boolean') prefData.offers = input.preferences.offers
+    if (typeof input.preferences.business_hours === 'boolean') prefData.businessHours = input.preferences.business_hours
+    if (typeof input.preferences.news === 'boolean') prefData.news = input.preferences.news
+    if (typeof input.preferences.event_updates === 'boolean') prefData.eventUpdates = input.preferences.event_updates
+    if (typeof input.preferences.announcement_updates === 'boolean')
+      prefData.announcementUpdates = input.preferences.announcement_updates
+    if (typeof input.preferences.theme_updates === 'boolean') prefData.themeUpdates = input.preferences.theme_updates
+
+    if (Object.keys(prefData).length > 0) {
+      await prisma.pushNotificationPreference
+        .upsert({
+          where: { pushSubscriptionId: id },
+          update: prefData,
+          create: {
+            pushSubscriptionId: id,
+            ...prefData,
+          },
+        })
+        .catch(() => null)
+    }
+  }
+
   return {
     id,
     muted: typeof input.muted === 'boolean' ? input.muted : !existing.isActive,
@@ -1108,6 +1127,13 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
 
   const dbItems: AppNotificationItem[] = []
 
+  let dailyBrief = {
+    newContacts: 0,
+    returningVisitors: 0,
+    meetingsToday: 0,
+    notesReceived: 0,
+  }
+
   if (input.userId) {
     const owned = await prisma.profile.findMany({
       where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
@@ -1118,50 +1144,82 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
     const profileById = new Map(owned.map((p) => [p.id, p]))
 
     if (profileIds.length) {
-      const [recentGuests, recentOneOnOnes, recentNotes] = await Promise.all([
+      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000)
+      const [newContactsCount, meetingsTodayCount, notesTodayCount] = await Promise.all([
+        prisma.guestUserData
+          .count({
+            where: { profileId: { in: profileIds }, createdAt: { gte: since24h } },
+          })
+          .catch(() => 0),
+        prisma.oneOnOneRequest
+          ?.count({
+            where: { profileId: { in: profileIds }, createdAt: { gte: since24h } },
+          })
+          .catch(() => 0) ?? 0,
+        prisma.userNote
+          .count({
+            where: { profileId: { in: profileIds }, createdAt: { gte: since24h } },
+          })
+          .catch(() => 0),
+      ])
+      const returningVisitorsCount = stored.filter((s) => s.audience === 'owner' && s.kind.includes('returning')).length
+      dailyBrief = {
+        newContacts: newContactsCount,
+        returningVisitors: returningVisitorsCount,
+        meetingsToday: meetingsTodayCount,
+        notesReceived: notesTodayCount,
+      }
+      const [recentGuests, recentOneOnOnes, recentNotes, recentWishes] = await Promise.all([
         prisma.guestUserData
           .findMany({
             where: { profileId: { in: profileIds } },
             orderBy: { createdAt: 'desc' },
-            take: 10,
+            take: 15,
           })
           .catch(() => []),
         prisma.oneOnOneRequest
           ?.findMany({
             where: { profileId: { in: profileIds } },
             orderBy: { createdAt: 'desc' },
-            take: 10,
+            take: 15,
           })
           .catch(() => []) ?? [],
         prisma.userNote
           .findMany({
             where: { profileId: { in: profileIds } },
             orderBy: { createdAt: 'desc' },
-            take: 5,
+            take: 10,
           })
           .catch(() => []),
+        prisma.crmEvent
+          ?.findMany({
+            where: { profileId: { in: profileIds } },
+            orderBy: { createdAt: 'desc' },
+            take: 15,
+          })
+          .catch(() => []) ?? [],
       ])
 
       for (const g of recentGuests) {
         const card = profileById.get(g.profileId)
         const leadName = crmLeadDisplayName(g) || 'New visitor'
-        const cardName = card?.name || 'Michaelangelo Casanova'
+        const cardName = card?.name || 'vBiz Me Card'
         dbItems.push({
           id: `guest_${g.id}`,
           eventId: `save_contact:${g.id}`,
           kind: 'lead_new',
           channel: 'leads',
           audience: 'owner',
-          title: `New lead · ${leadName}`,
-          body: `${leadName} saved your contact from ${cardName}`,
+          title: leadName,
+          body: `Saved your card`,
           lockTitle: cardName,
           lockBody: 'New lead',
           cardName,
-          cardSlug: card?.slug || 'michaelangelo-casanova',
+          cardSlug: card?.slug || '',
           profileId: g.profileId,
           leadName,
           leadPhone: g.phone || undefined,
-          url: '/crm?tab=leads',
+          url: `/crm?tab=leads&leadId=${g.id}`,
           createdAt: g.createdAt.toISOString(),
           read: false,
           actions: [
@@ -1173,19 +1231,20 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
 
       for (const r of recentOneOnOnes) {
         const card = profileById.get(r.profileId)
-        const cardName = card?.name || 'Michaelangelo Casanova'
+        const cardName = card?.name || 'vBiz Me Card'
+        const statusBody = r.status === 'scheduled' ? 'Meeting confirmed' : r.message || 'Requested a 1-on-1'
         dbItems.push({
           id: `1on1_${r.id}`,
           eventId: `one_on_one:${r.id}`,
           kind: 'one_on_one_request',
           channel: 'meetings',
           audience: 'owner',
-          title: `1-on-1 request · ${r.guestName}`,
-          body: r.message || `Requested a 1-on-1 session on ${cardName}`,
+          title: r.guestName,
+          body: statusBody,
           lockTitle: cardName,
           lockBody: '1-on-1 request',
           cardName,
-          cardSlug: card?.slug || 'michaelangelo-casanova',
+          cardSlug: card?.slug || '',
           profileId: r.profileId,
           leadName: r.guestName,
           leadPhone: r.guestPhone || undefined,
@@ -1193,7 +1252,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           createdAt: r.createdAt.toISOString(),
           read: r.status !== 'open',
           actions: [
-            { id: 'accept_meeting', label: 'Accept', kind: 'primary' },
+            { id: 'accept_meeting', label: 'Accept meeting', kind: 'primary' },
             { id: 'propose_time', label: 'New time', kind: 'secondary' },
           ],
         })
@@ -1201,19 +1260,25 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
 
       for (const n of recentNotes) {
         const card = profileById.get(n.profileId)
-        const cardName = card?.name || 'Michaelangelo Casanova'
+        const cardName = card?.name || 'vBiz Me Card'
+        const nMeta =
+          n.meta && typeof n.meta === 'object' && !Array.isArray(n.meta) ? (n.meta as Record<string, unknown>) : {}
+        const senderName =
+          (typeof nMeta.name === 'string' && nMeta.name.trim()) ||
+          (typeof nMeta.senderName === 'string' && nMeta.senderName.trim()) ||
+          'Card visitor'
         dbItems.push({
           id: `note_${n.id}`,
           eventId: `card_note:${n.id}`,
           kind: 'card_note',
-          channel: 'crm',
+          channel: 'leads',
           audience: 'owner',
-          title: 'New note on your vBiz Me card',
-          body: n.content.slice(0, 140),
+          title: senderName,
+          body: n.content ? `“${n.content.slice(0, 120)}”` : 'Left you a note',
           lockTitle: cardName,
           lockBody: 'New note on your card',
           cardName,
-          cardSlug: card?.slug || 'michaelangelo-casanova',
+          cardSlug: card?.slug || '',
           profileId: n.profileId,
           url: '/?contacts=1&tab=notes',
           createdAt: n.createdAt.toISOString(),
@@ -1222,6 +1287,32 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
             { id: 'reply_note', label: 'Reply', kind: 'primary' },
             { id: 'open_note', label: 'Open note', kind: 'secondary' },
           ],
+        })
+      }
+
+      for (const w of recentWishes) {
+        const card = w.profileId ? profileById.get(w.profileId) : owned[0]
+        const cardName = card?.name || 'vBiz Me Card'
+        const isDelivered = Boolean(w.reminderSentAt)
+        dbItems.push({
+          id: `wish_${w.id}`,
+          eventId: `crm_wish:${w.id}`,
+          kind: isDelivered ? 'wish_delivered' : 'wish_changed',
+          channel: 'crm',
+          audience: 'owner',
+          title: w.type || w.host || 'Wish & Outreach',
+          body: isDelivered
+            ? `Delivered · ${w.description ? w.description.slice(0, 80) : w.type || 'Wish'}`
+            : `Scheduled · ${w.date || w.type || 'Wish'}`,
+          lockTitle: cardName,
+          lockBody: 'Wish & Outreach',
+          cardName,
+          cardSlug: card?.slug || '',
+          profileId: w.profileId || undefined,
+          url: '/crm?tab=wish',
+          createdAt: w.createdAt.toISOString(),
+          read: false,
+          actions: [{ id: 'open_wish', label: 'Open wish', kind: 'primary' }],
         })
       }
     }
@@ -1384,6 +1475,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
   return {
     items: combined.slice(0, 50),
     unreadCount: combined.filter((i) => !i.read).length,
+    dailyBrief,
   }
 }
 
@@ -1399,44 +1491,7 @@ export async function listCallerIdNumbers(user?: { id: string; role: string } | 
     cardSlug: string
     lastActivity: string
     leadUrl: string
-  }> = [
-    {
-      id: 'lead_clinton_weston',
-      phone: '(860) 384-5921',
-      normalizedDigits: '8603845921',
-      name: 'Clinton H. Weston Jr',
-      company: 'Weston & Hall Holdings',
-      tag: 'Warm lead',
-      cardName: 'Michaelangelo Casanova',
-      cardSlug: 'michaelangelo-casanova',
-      lastActivity: 'Saved your card · 1-on-1 Tuesday 2:00 PM',
-      leadUrl: '/crm?tab=leads&lead=clinton-weston',
-    },
-    {
-      id: 'lead_sara_lee',
-      phone: '(415) 890-3312',
-      normalizedDigits: '4158903312',
-      name: 'Sara Lee',
-      company: 'Apex Studio Partners',
-      tag: '1-on-1 request',
-      cardName: 'Michaelangelo Casanova',
-      cardSlug: 'michaelangelo-casanova',
-      lastActivity: 'Requested Thu, May 21 · 2:00 PM · 30 min',
-      leadUrl: '/crm?tab=calendar',
-    },
-    {
-      id: 'lead_john_smith',
-      phone: '(212) 555-0198',
-      normalizedDigits: '2125550198',
-      name: 'John Smith',
-      company: 'Harbor Ventures',
-      tag: 'New lead',
-      cardName: 'Michaelangelo Casanova',
-      cardSlug: 'michaelangelo-casanova',
-      lastActivity: 'Saved your contact 2m ago',
-      leadUrl: '/crm?tab=leads',
-    },
-  ]
+  }> = []
 
   if (user?.id) {
     const scopeKind = resolveCrmScopeKind(user.role)
@@ -1462,7 +1517,7 @@ export async function listCallerIdNumbers(user?: { id: string; role: string } | 
         take: 200,
       })
 
-      const seenDigits = new Set(numbers.map((n) => n.normalizedDigits))
+      const seenDigits = new Set<string>()
       for (const g of guests) {
         const rawPhone = (g.phone || '').trim()
         const digits = rawPhone.replace(/\D/g, '').slice(-10)
