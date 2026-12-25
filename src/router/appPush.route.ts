@@ -10,11 +10,12 @@ router.post('/devices/test', appPushController.sendDeviceTest)
 router.post('/devices/received', appPushController.acknowledgeReceived)
 
 router.get('/connect/browser', authMiddleware.isAuthenticateUser, appPushController.connectBrowser)
-router.post('/connect/login', appPushController.loginOwner)
+router.post('/connect/refresh', appPushController.refreshSession)
+router.post('/connect/disconnect', appPushController.disconnectOwner)
 router.post('/connect/browser/exchange', appPushController.exchangeBrowserConnect)
 router.post('/connect/card', appPushController.connectCard)
-router.post('/connect/phone', appPushController.connectPhone)
-router.post('/connect/phone/verify', appPushController.verifyPhone)
+router.post('/connect/deferred', appPushController.recordDeferredCard)
+router.post('/connect/deferred/claim', appPushController.claimDeferredCard)
 
 router.get('/connections', appPushController.listConnections)
 router.patch('/connections/:id', appPushController.updateConnection)
@@ -24,7 +25,5 @@ router.get('/notifications', appPushController.listNotifications)
 router.get('/caller-id/numbers', appPushController.listCallerIdNumbers)
 
 router.post('/actions/announcement', appPushController.createAnnouncementAction)
-router.post('/actions/one-on-one-reply', appPushController.replyOneOnOneAction)
-router.post('/actions/reminder-done', appPushController.reminderDoneAction)
 
 export default router

@@ -211,8 +211,9 @@ const saveNote = catchAsyncError(async (req, res) => {
   if (!profileId || !content) {
     return sendPublicResponse(res, { success: false, data: null, error: 'profile_id and content are required' }, 400)
   }
+  const guestId = String(req.query.guest_id || req.body?.guest_id || '').trim() || undefined
   const pushEndpoint = String(req.body?.push_endpoint || '').trim() || undefined
-  const data = await publicCardService.saveNote(profileId, content, { authorName, visitorId, pushEndpoint })
+  const data = await publicCardService.saveNote(profileId, content, { authorName, visitorId, guestId, pushEndpoint })
   sendPublicResponse(res, { success: true, data })
 })
 

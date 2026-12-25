@@ -1,14 +1,17 @@
+import jwt from 'jsonwebtoken'
 import crypto from 'node:crypto'
 import config from '../configs/config'
 import { buildFrontendPublicCardPath } from '../constants/frontendPublicCardPath'
 import { isStaffRole } from '../constants/userRole'
 import AppError from '../error/AppError'
+import authUtils from '../utils/auth.utils'
 import { crmLeadDisplayName, guestSaveCrmContactableWhere } from '../utils/crmLeadOrigin'
 import { crmProfileWhere, resolveCrmScopeKind } from '../utils/crmScope'
 import logger from '../utils/logger'
 import { prisma } from '../utils/prisma'
 import { retryOnUniqueConflict } from '../utils/prismaErrors'
 import { directCardOwnerId, resolveStoredAudience } from '../utils/pushAudience'
+import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
 import type { PushPayload, SnakeCasePreferences } from './push.service'
 import { mediaFromProfile, preferencesToSnake } from './push.service'
 
@@ -59,14 +62,7 @@ type BrowserExchangeRow = {
   expiresAt: number
 }
 
-type PhoneOtpRow = {
-  phone: string
-  code: string
-  expiresAt: number
-}
-
 const browserExchanges = new Map<string, BrowserExchangeRow>()
-const phoneOtps = new Map<string, PhoneOtpRow>()
 const deviceNotifHistory = new Map<string, AppNotificationItem[]>()
 const deviceOwnerPrefs = new Map<
   string,
@@ -239,7 +235,7 @@ export async function sendFcmNotification(
     lockTitle,
     lockBody,
     cardName: payload.businessName || 'vBiz Me',
-    cardSlug: payload.slug || 'michaelangelo-casanova',
+    cardSlug: payload.slug || '',
     cardIcon: payload.icon || payload.avatarUrl,
     profileId: payload.profileId || payload.profile_id,
     url: payload.url || '/',
@@ -259,8 +255,9 @@ export async function sendFcmNotification(
 
   const auth = await getFirebaseAccessToken()
   if (!auth) {
-    // Dev/local mode without Firebase credentials: recorded in device feed for immediate app sync
-    return true
+    // Still recorded in the in-app feed above, but nothing reached the phone.
+    logger.warn('FCM is not configured; push was not delivered')
+    return false
   }
 
   try {
@@ -414,6 +411,8 @@ export async function registerAppDevice(input: {
   userId?: string | null
   browserEndpoint?: string
   pauseBrowserPush?: boolean
+  /** Explicit connect / follow. A routine re-registration must not undo a mute. */
+  reactivate?: boolean
 }) {
   const rawToken = (input.token || '').trim()
   if (!rawToken) throw new AppError(400, 'Device push token is required')
@@ -424,10 +423,9 @@ export async function registerAppDevice(input: {
   const browser = `vBizMeConnect/${input.appVersion || '1.0.0'} (${input.model || platform})`
 
   const targetProfileIds = new Set<string>()
-  let audience: 'owner' | 'follower' = input.audience === 'owner' ? 'owner' : 'follower'
+  const ownedProfileIds = new Set<string>()
 
   if (input.userId) {
-    audience = 'owner'
     const owned = await prisma.profile.findMany({
       where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
       select: { id: true, userId: true, companyUserId: true },
@@ -435,7 +433,8 @@ export async function registerAppDevice(input: {
     })
     for (const card of owned) {
       if (directCardOwnerId(card) === input.userId || card.userId === input.userId) {
-        targetProfileIds.add(card.id)
+        ownedProfileIds.add(card.id)
+        if (input.audience === 'owner') targetProfileIds.add(card.id)
       }
     }
   }
@@ -450,18 +449,6 @@ export async function registerAppDevice(input: {
     if (card) targetProfileIds.add(card.id)
   }
 
-  // If the card slug is not found yet in DB, fall back to the first public card so the device is registered in PushSubscription
-  if (targetProfileIds.size === 0) {
-    const fallbackCard = await prisma.profile.findFirst({
-      where: { isPublic: true },
-      orderBy: { updatedAt: 'desc' },
-      select: { id: true },
-    })
-    if (fallbackCard) {
-      targetProfileIds.add(fallbackCard.id)
-    }
-  }
-
   const registeredCards: Array<{ id: string; slug: string | null; name: string; audience: string }> = []
   for (const profileId of targetProfileIds) {
     const card = await prisma.profile.findUnique({
@@ -474,7 +461,9 @@ export async function registerAppDevice(input: {
         where: { profileId_endpointHash: { profileId: card.id, endpointHash } },
         select: { audience: true },
       })
-      const storedAudience = resolveStoredAudience(existing?.audience, audience)
+      // Owner alerts contain lead details, so "owner" comes from the signed-in account, never from the request body.
+      const cardAudience = ownedProfileIds.has(card.id) ? 'owner' : 'follower'
+      const storedAudience = input.userId ? cardAudience : resolveStoredAudience(existing?.audience, cardAudience)
       return prisma.pushSubscription.upsert({
         where: { profileId_endpointHash: { profileId: card.id, endpointHash } },
         create: {
@@ -495,7 +484,7 @@ export async function registerAppDevice(input: {
           browser,
           platform,
           audience: storedAudience,
-          isActive: true,
+          ...(input.reactivate ? { isActive: true } : {}),
           lastUsedAt: new Date(),
         },
       })
@@ -513,7 +502,7 @@ export async function registerAppDevice(input: {
       ? await pauseBrowserPushSubscriptions({
           profileIds: [...targetProfileIds],
           platform,
-          audience,
+          audience: input.userId && input.audience === 'owner' ? 'owner' : 'follower',
           browserEndpoint: input.browserEndpoint,
         })
       : 0
@@ -545,7 +534,7 @@ export async function updateAppDevicePrefs(input: {
   profileId?: string
   preferences?: Partial<SnakeCasePreferences>
 }) {
-  const fcmToken = extractFcmToken(input.token || 'local-demo-device')
+  const fcmToken = extractFcmToken(input.token)
   const current = deviceOwnerPrefs.get(fcmToken) || {
     leads: true,
     meetings: true,
@@ -575,7 +564,8 @@ export async function sendAppDeviceTest(input: {
   body?: string
   userId?: string | null
 }) {
-  const rawToken = (input.token || 'demo-android-token').trim()
+  const rawToken = (input.token || '').trim()
+  if (!rawToken) throw new AppError(400, 'Device push token is required')
   const endpoint = toFcmEndpoint(rawToken)
   const endpointHash = hashEndpoint(endpoint)
 
@@ -592,16 +582,8 @@ export async function sendAppDeviceTest(input: {
     })
   }
 
-  if (!profile) {
-    profile = await prisma.profile.findFirst({
-      where: { isPublic: true },
-      orderBy: { updatedAt: 'desc' },
-      select: profileMediaSelect,
-    })
-  }
-
-  const businessName = profile?.companyName || profile?.name || 'Michaelangelo Casanova'
-  const slug = profile?.slug || 'michaelangelo-casanova'
+  const businessName = profile?.companyName || profile?.name || 'vBiz Me Connects'
+  const slug = profile?.slug || ''
   const media = profile ? mediaFromProfile(profile) : { icon: undefined, avatarUrl: undefined }
 
   let subId = 'virtual-sub'
@@ -619,7 +601,7 @@ export async function sendAppDeviceTest(input: {
     type: input.kind?.trim() || 'owner_test',
     slug,
     businessName,
-    url: buildFrontendPublicCardPath(slug),
+    url: slug ? buildFrontendPublicCardPath(slug) : '/',
     icon: media.icon,
     avatarUrl: media.avatarUrl,
     profileId: profile?.id,
@@ -648,73 +630,45 @@ export async function sendAppDeviceTest(input: {
   }
 }
 
-export async function loginAppOwner(input: {
-  email: string
-  password?: string
-  deviceToken?: string
-  browserEndpoint?: string
-}) {
-  const email = (input.email || '').trim().toLowerCase()
-  if (!email) throw new AppError(400, 'Email is required')
+const APP_SESSION_TTL = '60d'
 
-  const user = await prisma.user.findUnique({
-    where: { email },
-  })
+/** Separate key so an app session token can never be used as a website access/refresh token. */
+function appSessionSecret(): string {
+  const base = config.REFRESH_TOKEN.SECRET
+  if (!base) throw new AppError(500, 'App sessions are not configured')
+  return `${base}:vbizme-connect-app`
+}
 
-  if (!user) {
-    throw new AppError(401, 'Invalid Back Office email or password')
-  }
+/** Changes with the password, so changing it signs every phone out. */
+const passwordVersion = (user: { password: string | null }) =>
+  crypto
+    .createHash('sha256')
+    .update(user.password || '')
+    .digest('hex')
+    .slice(0, 16)
 
-  if (!user.password || !input.password) {
-    throw new AppError(401, 'Invalid Back Office email or password')
-  }
-  const authUtils = (await import('../utils/auth.utils')).default
-  const isMatch = await authUtils.comparePassword(input.password, user.password)
-  if (!isMatch) {
-    throw new AppError(401, 'Invalid Back Office email or password')
-  }
-
-  const tokens = authUtils.issueTokens(user)
-
-  let pausedBrowserSubscriptions = 0
-  if (input.deviceToken) {
-    const reg = await registerAppDevice({
-      token: input.deviceToken,
-      audience: 'owner',
-      userId: user.id,
-      browserEndpoint: input.browserEndpoint,
-      pauseBrowserPush: true,
-    })
-    pausedBrowserSubscriptions = reg.pausedBrowserSubscriptions
-  }
-
-  const cards = await prisma.profile.findMany({
-    where: { OR: [{ userId: user.id }, { companyUserId: user.id }] },
-    select: profileMediaSelect,
-    orderBy: { updatedAt: 'desc' },
-    take: 30,
-  })
-
+async function issueAppSession(user: Parameters<typeof authUtils.issueTokens>[0] & { password: string | null }) {
   return {
-    accessToken: tokens.accessToken,
-    refreshToken: tokens.refreshToken,
-    pausedBrowserSubscriptions,
-    profile: {
-      id: user.id,
-      email: user.email,
-      name: user.name || cards[0]?.name || 'Card Owner',
-      role: user.role,
-    },
-    cards: cards.map((card) => ({
-      id: card.id,
-      slug: card.slug || card.id,
-      name: card.name,
-      designation: card.designation || 'Card Owner',
-      companyName: card.companyName || 'vBiz Me',
-      icon: mediaFromProfile(card).icon,
-      role: 'owner' as const,
-    })),
+    accessToken: authUtils.issueTokens(user).accessToken,
+    refreshToken: jwt.sign({ id: user.id, pv: passwordVersion(user) }, appSessionSecret(), {
+      expiresIn: APP_SESSION_TTL,
+    }),
   }
+}
+
+/** Website sessions last 24h; the phone renews its own so owners are not sent back to the browser every day. */
+export async function refreshAppSession(refreshToken: string) {
+  let payload: { id?: unknown; pv?: unknown }
+  try {
+    payload = jwt.verify(refreshToken, appSessionSecret()) as { id?: unknown; pv?: unknown }
+  } catch {
+    throw new AppError(401, 'App session expired. Log in to Back Office again.')
+  }
+  const user = typeof payload.id === 'string' ? await prisma.user.findUnique({ where: { id: payload.id } }) : null
+  if (!user || user.deletedAt || payload.pv !== passwordVersion(user)) {
+    throw new AppError(401, 'App session expired. Log in to Back Office again.')
+  }
+  return issueAppSession(user)
 }
 
 export async function createBrowserConnectToken(user: { id: string; email: string; browserEndpoint?: string }) {
@@ -745,8 +699,9 @@ export async function exchangeBrowserConnectToken(input: {
   browserExchanges.delete(input.exchangeToken.trim())
 
   const user = await prisma.user.findUnique({ where: { id: row.userId } })
-  const authUtils = user ? (await import('../utils/auth.utils')).default : null
-  const tokens = user && authUtils ? authUtils.issueTokens(user) : null
+  if (!user) throw new AppError(401, 'This account is no longer available')
+  authUtils.assertCanAuthenticate(user)
+  const tokens = await issueAppSession(user)
 
   let pausedBrowserSubscriptions = 0
   if (input.deviceToken) {
@@ -756,6 +711,16 @@ export async function exchangeBrowserConnectToken(input: {
       userId: row.userId,
       browserEndpoint: input.browserEndpoint || row.browserEndpoint,
       pauseBrowserPush: true,
+      reactivate: true,
+    })
+    // The phone may have belonged to another account: stop that account's owner alerts here.
+    await prisma.pushSubscription.updateMany({
+      where: {
+        endpointHash: hashEndpoint(reg.endpoint),
+        audience: 'owner',
+        profileId: { notIn: reg.registeredCards.map((card) => card.id) },
+      },
+      data: { isActive: false },
     })
     pausedBrowserSubscriptions = reg.pausedBrowserSubscriptions
   }
@@ -769,8 +734,9 @@ export async function exchangeBrowserConnectToken(input: {
   return {
     userId: row.userId,
     email: row.email,
-    accessToken: tokens?.accessToken,
-    refreshToken: tokens?.refreshToken,
+    name: user.name,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
     pausedBrowserSubscriptions,
     cards: cards.map((card) => ({
       id: card.id,
@@ -788,13 +754,12 @@ export async function connectPublicCard(input: {
   cardSlug?: string
   profileId?: string
   deviceToken: string
+  userId?: string | null
   guestId?: string
-  email?: string
-  phone?: string
   browserEndpoint?: string
-  clientIp?: string
-  preferences?: Partial<SnakeCasePreferences>
 }) {
+  if (!input.profileId && !input.cardSlug?.trim()) throw new AppError(400, 'Card is required')
+
   const card = input.profileId
     ? await prisma.profile.findUnique({ where: { id: input.profileId }, select: profileMediaSelect })
     : await prisma.profile.findFirst({ where: { slug: input.cardSlug?.trim() }, select: profileMediaSelect })
@@ -807,8 +772,10 @@ export async function connectPublicCard(input: {
     token: input.deviceToken,
     profileId: card.id,
     audience: 'follower',
+    userId: input.userId,
     browserEndpoint: input.browserEndpoint,
     pauseBrowserPush: true,
+    reactivate: true,
   })
 
   // Link this customer's native app device (`endpointHash`) to their saved contact (`GuestUserData`)
@@ -816,45 +783,17 @@ export async function connectPublicCard(input: {
   // so 1-on-1 updates, Wishes & Outreach, and Note replies reach their mobile app with ZERO login and ZERO OTP!
   const endpointHash = hashEndpoint(reg.endpoint)
   const guestId = (input.guestId || '').trim()
-  const email = (input.email || '').trim().toLowerCase()
-  const phone = (input.phone || '').trim()
-  const recentWindow = new Date(Date.now() - 48 * 60 * 60 * 1000)
 
   try {
-    let matchedGuests = guestId
+    // Only this browser's own guestId may link personal data. Guessing by "most recent save"
+    // would send one visitor's replies and meetings to another visitor's phone.
+    const matchedGuests = guestId
       ? await prisma.guestUserData.findMany({
           where: { profileId: card.id, meta: { path: ['guestId'], equals: guestId } },
           select: { id: true, email: true, phone: true, meta: true },
           take: 10,
         })
       : []
-
-    if (!matchedGuests.length && email) {
-      matchedGuests = await prisma.guestUserData.findMany({
-        where: { profileId: card.id, email: { equals: email, mode: 'insensitive' } },
-        select: { id: true, email: true, phone: true, meta: true },
-        take: 10,
-      })
-    }
-
-    if (!matchedGuests.length && phone) {
-      matchedGuests = await prisma.guestUserData.findMany({
-        where: { profileId: card.id, phone: { contains: phone.replace(/\D/g, '').slice(-7) } },
-        select: { id: true, email: true, phone: true, meta: true },
-        take: 10,
-      })
-    }
-
-    // If opened right after saving the vCard on the same phone/network without explicit guestId query param,
-    // link to the most recent GuestUserData saved on this card in the last 48 hours
-    if (!matchedGuests.length) {
-      matchedGuests = await prisma.guestUserData.findMany({
-        where: { profileId: card.id, createdAt: { gte: recentWindow } },
-        orderBy: { createdAt: 'desc' },
-        select: { id: true, email: true, phone: true, meta: true },
-        take: 1,
-      })
-    }
 
     for (const g of matchedGuests) {
       const meta =
@@ -882,25 +821,27 @@ export async function connectPublicCard(input: {
       }
     }
 
-    // Also link any recent UserNote on this card to this device's endpointHash so owner replies push to the phone
-    const recentNotes = await prisma.userNote
-      .findMany({
-        where: { profileId: card.id, createdAt: { gte: recentWindow } },
-        orderBy: { createdAt: 'desc' },
-        take: 3,
-      })
-      .catch(() => [])
-    for (const n of recentNotes) {
+    const browserEndpoint = input.browserEndpoint?.trim()
+    const noteOwner = [
+      ...(guestId ? [{ meta: { path: ['guestId'], equals: guestId } }] : []),
+      ...(browserEndpoint ? [{ meta: { path: ['pushEndpointHash'], equals: hashEndpoint(browserEndpoint) } }] : []),
+    ]
+    const ownNotes = noteOwner.length
+      ? await prisma.userNote.findMany({
+          where: { profileId: card.id, OR: noteOwner },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+        })
+      : []
+    for (const n of ownNotes) {
       const nMeta =
         n.meta && typeof n.meta === 'object' && !Array.isArray(n.meta) ? (n.meta as Record<string, unknown>) : {}
-      if (!nMeta.pushEndpointHash || (guestId && nMeta.visitorId === guestId)) {
-        await prisma.userNote
-          .update({
-            where: { id: n.id },
-            data: { meta: { ...nMeta, pushEndpointHash: endpointHash } },
-          })
-          .catch(() => undefined)
-      }
+      await prisma.userNote
+        .update({
+          where: { id: n.id },
+          data: { meta: { ...nMeta, pushEndpointHash: endpointHash } },
+        })
+        .catch(() => undefined)
     }
   } catch (err) {
     logger.warn('connectPublicCard visitor link skipped', err)
@@ -917,62 +858,9 @@ export async function connectPublicCard(input: {
       designation: card.designation,
       companyName: card.companyName,
       icon: mediaFromProfile(card).icon,
-      role: 'follower' as const,
+      role: reg.registeredCards[0]?.audience === 'owner' ? ('owner' as const) : ('follower' as const),
       muted: false,
     },
-  }
-}
-
-export async function requestPhoneVerification(phone: string) {
-  const cleaned = (phone || '').trim()
-  if (!cleaned) throw new AppError(400, 'Phone number is required')
-  const code = '248910'
-  phoneOtps.set(cleaned, {
-    phone: cleaned,
-    code,
-    expiresAt: Date.now() + 10 * 60 * 1000,
-  })
-  return {
-    phone: cleaned,
-    sent: true,
-    expiresInSeconds: 600,
-    demoCode: config.NODE_ENV !== 'production' ? code : undefined,
-  }
-}
-
-export async function verifyPhoneConnect(input: { phone: string; code: string; deviceToken?: string }) {
-  const cleaned = (input.phone || '').trim()
-  const stored = phoneOtps.get(cleaned)
-  if (!stored || stored.expiresAt < Date.now() || stored.code !== input.code.trim()) {
-    throw new AppError(400, 'Invalid or expired verification code')
-  }
-  phoneOtps.delete(cleaned)
-
-  const digits = cleaned.replace(/\D/g, '').slice(-10)
-  const guestRows =
-    digits.length >= 7
-      ? await prisma.guestUserData.findMany({
-          where: { phone: { contains: digits } },
-          select: { profileId: true },
-          take: 25,
-        })
-      : []
-
-  const profileIds = [...new Set(guestRows.map((g) => g.profileId))]
-  if (input.deviceToken && profileIds.length) {
-    for (const profileId of profileIds) {
-      await registerAppDevice({
-        token: input.deviceToken,
-        profileId,
-        audience: 'follower',
-      })
-    }
-  }
-
-  return {
-    verified: true,
-    phone: cleaned,
-    linkedCardCount: profileIds.length,
   }
 }
 
@@ -1029,7 +917,14 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
       take: 40,
     })
     for (const s of subs) {
-      if (!s.profile || seenProfileIds.has(s.profile.id)) continue
+      if (!s.profile) continue
+      const ownedCard = ownerCards.find((c) => c.profileId === s.profileId)
+      if (ownedCard) {
+        ownedCard.id = s.id
+        ownedCard.muted = !s.isActive
+        continue
+      }
+      if (seenProfileIds.has(s.profile.id)) continue
       seenProfileIds.add(s.profile.id)
       const item = {
         id: s.id,
@@ -1054,17 +949,25 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
   }
 }
 
-export async function updateAppConnection(
-  id: string,
-  input: { muted?: boolean; preferences?: Partial<SnakeCasePreferences> }
-) {
-  const existing = await prisma.pushSubscription
-    .findUnique({ where: { id }, include: { preferences: true } })
-    .catch(() => null)
+/** Finds a connection on the calling phone only. Accepts a subscription id or the card's profile id. */
+async function requireDeviceConnection(id: string, deviceToken?: string) {
+  if (!deviceToken?.trim()) throw new AppError(400, 'Device push token is required')
+  const existing = await prisma.pushSubscription.findFirst({
+    where: {
+      endpointHash: hashEndpoint(toFcmEndpoint(deviceToken)),
+      OR: [{ id }, { profileId: id.replace(/^conn_owner_/, '') }],
+    },
+  })
+  if (!existing) throw new AppError(404, 'This card is not connected on this phone')
+  return existing
+}
 
-  if (!existing) {
-    return { id, muted: Boolean(input.muted), updated: true }
-  }
+export async function updateAppConnection(
+  connectionId: string,
+  input: { deviceToken?: string; muted?: boolean; preferences?: Partial<SnakeCasePreferences> }
+) {
+  const existing = await requireDeviceConnection(connectionId, input.deviceToken)
+  const { id } = existing
 
   if (typeof input.muted === 'boolean') {
     await prisma.pushSubscription.update({
@@ -1090,16 +993,14 @@ export async function updateAppConnection(
     if (typeof input.preferences.theme_updates === 'boolean') prefData.themeUpdates = input.preferences.theme_updates
 
     if (Object.keys(prefData).length > 0) {
-      await prisma.pushNotificationPreference
-        .upsert({
-          where: { pushSubscriptionId: id },
-          update: prefData,
-          create: {
-            pushSubscriptionId: id,
-            ...prefData,
-          },
-        })
-        .catch(() => null)
+      await prisma.pushNotificationPreference.upsert({
+        where: { pushSubscriptionId: id },
+        update: prefData,
+        create: {
+          pushSubscriptionId: id,
+          ...prefData,
+        },
+      })
     }
   }
 
@@ -1110,15 +1011,25 @@ export async function updateAppConnection(
   }
 }
 
-export async function removeAppConnection(id: string) {
-  await prisma.pushSubscription
-    .update({
-      where: { id },
-      data: { isActive: false },
-    })
-    .catch(() => null)
+export async function removeAppConnection(connectionId: string, deviceToken?: string) {
+  const existing = await requireDeviceConnection(connectionId, deviceToken)
+  if (existing.audience === 'owner') {
+    await prisma.pushSubscription.update({ where: { id: existing.id }, data: { isActive: false } })
+  } else {
+    // Deleted, not paused: a paused row would come back in the app as a muted card.
+    await prisma.pushSubscription.delete({ where: { id: existing.id } })
+  }
+  return { id: existing.id, removed: true }
+}
 
-  return { id, removed: true }
+/** "Disconnect this phone": stop owner alerts here. Followed cards stay. */
+export async function disconnectAppOwner(deviceToken?: string) {
+  if (!deviceToken?.trim()) throw new AppError(400, 'Device push token is required')
+  const res = await prisma.pushSubscription.updateMany({
+    where: { endpointHash: hashEndpoint(toFcmEndpoint(deviceToken)), audience: 'owner' },
+    data: { isActive: false },
+  })
+  return { disconnected: res.count }
 }
 
 export async function listAppNotifications(input: { deviceToken?: string; userId?: string | null; filter?: string }) {
@@ -1248,12 +1159,15 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           profileId: r.profileId,
           leadName: r.guestName,
           leadPhone: r.guestPhone || undefined,
-          url: `/vcards/edit/home/${r.profileId}`,
+          url: buildOwnerBackofficePath('one_on_one', r.profileId),
           createdAt: r.createdAt.toISOString(),
           read: r.status !== 'open',
           actions: [
-            { id: 'accept_meeting', label: 'Accept meeting', kind: 'primary' },
-            { id: 'propose_time', label: 'New time', kind: 'secondary' },
+            {
+              id: 'open_request',
+              label: r.status === 'open' ? 'Propose times' : 'Open request',
+              kind: 'primary',
+            },
           ],
         })
       }
@@ -1343,8 +1257,8 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
 
       for (const a of announcements) {
         const card = followedById.get(a.profileId)
-        const cardName = card?.name || 'Michaelangelo Casanova'
-        const slug = card?.slug || 'michaelangelo-casanova'
+        const cardName = card?.name || 'vBiz Me card'
+        const slug = card?.slug || ''
         const eventId = `announce_db:${a.id}`
         if (stored.some((s) => s.eventId === eventId) || dbItems.some((d) => d.eventId === eventId)) continue
         dbItems.push({
@@ -1393,8 +1307,8 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
         const lastReply = typeof adminObj.lastReply === 'string' ? adminObj.lastReply.trim() : ''
         if (!lastReply) continue
         const card = followedById.get(n.profileId)
-        const cardName = card?.name || 'Michaelangelo Casanova'
-        const slug = card?.slug || 'michaelangelo-casanova'
+        const cardName = card?.name || 'vBiz Me card'
+        const slug = card?.slug || ''
         const eventId = `note_reply:${n.id}:${String(adminObj.lastReplyAt || '')}`
         if (stored.some((s) => s.eventId === eventId) || dbItems.some((d) => d.eventId === eventId)) continue
         dbItems.push({
@@ -1436,8 +1350,8 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
 
       for (const reqRow of customerOneOnOnes) {
         const card = followedById.get(reqRow.profileId)
-        const cardName = card?.name || 'Michaelangelo Casanova'
-        const slug = card?.slug || 'michaelangelo-casanova'
+        const cardName = card?.name || 'vBiz Me card'
+        const slug = card?.slug || ''
         const eventId = `cust_1on1:${reqRow.id}:${reqRow.status}`
         if (stored.some((s) => s.eventId === eventId) || dbItems.some((d) => d.eventId === eventId)) continue
         const statusTitle =
@@ -1551,75 +1465,188 @@ export async function listCallerIdNumbers(user?: { id: string; role: string } | 
 }
 
 export async function publishQuickAnnouncement(input: {
-  userId?: string | null
+  user: { id: string; role: string } | null
   profileId?: string
   cardSlug?: string
   title?: string
   body: string
 }) {
+  if (!input.user) throw new AppError(401, 'Log in to Back Office to send an announcement')
   const message = (input.body || '').trim()
   if (!message) throw new AppError(400, 'Announcement text is required')
   const title = (input.title || 'New announcement').trim()
 
-  let profile = input.profileId
-    ? await prisma.profile.findUnique({ where: { id: input.profileId }, select: profileMediaSelect })
-    : input.cardSlug
-      ? await prisma.profile.findFirst({ where: { slug: input.cardSlug }, select: profileMediaSelect })
-      : null
+  const ownedOnly = isStaffRole(input.user.role)
+    ? {}
+    : { OR: [{ userId: input.user.id }, { companyUserId: input.user.id }] }
+  const target = input.profileId ? { id: input.profileId } : input.cardSlug ? { slug: input.cardSlug } : null
+  if (!target && isStaffRole(input.user.role)) throw new AppError(400, 'Choose a card for this announcement')
 
-  if (!profile && input.userId) {
-    profile = await prisma.profile.findFirst({
-      where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
-      select: profileMediaSelect,
+  const profile = await prisma.profile.findFirst({
+    where: { ...(target || {}), ...ownedOnly },
+    select: profileMediaSelect,
+  })
+  if (!profile) throw new AppError(403, 'You can only send announcements from your own card')
+
+  const announcement = await prisma.announcementDirect.create({
+    data: {
+      profileId: profile.id,
+      title,
+      description: message,
+      status: '1',
+    },
+  })
+
+  const subs = await prisma.pushSubscription.findMany({
+    where: {
+      profileId: profile.id,
+      isActive: true,
+      endpoint: { startsWith: F2_PREFIX },
+      OR: [{ preferences: { is: null } }, { preferences: { is: { announcementUpdates: true } } }],
+    },
+    select: { id: true, endpoint: true },
+  })
+  const media = mediaFromProfile(profile)
+  const slug = profile.slug || ''
+  let delivered = 0
+  for (const sub of subs) {
+    const ok = await sendFcmNotification(sub, {
+      title,
+      body: message,
+      type: 'announcement_updates',
+      slug,
+      businessName: profile.name || 'vBiz Me card',
+      url: slug ? buildFrontendPublicCardPath(slug) : '/',
+      icon: media.icon,
+      avatarUrl: media.avatarUrl,
+      profileId: profile.id,
+      // Same id the inbox uses for this row, so the app shows it once.
+      eventId: `announce_db:${announcement.id}`,
     })
-  }
-
-  if (profile) {
-    await prisma.announcementDirect
-      .create({
-        data: {
-          profileId: profile.id,
-          title,
-          description: message,
-          status: '1',
-        },
-      })
-      .catch((err) => logger.warn('announcementDirect create skipped', err))
-
-    // Fan out push notification to all followers + app devices on this card
-    const subs = await prisma.pushSubscription
-      .findMany({
-        where: { profileId: profile.id, isActive: true },
-        select: { id: true, endpoint: true },
-      })
-      .catch(() => [])
-    const media = mediaFromProfile(profile)
-    const slug = profile.slug || 'michaelangelo-casanova'
-    for (const sub of subs) {
-      if (isFcmEndpoint(sub.endpoint)) {
-        await sendFcmNotification(sub, {
-          title,
-          body: message,
-          type: 'announcement_updates',
-          slug,
-          businessName: profile.name || 'Michaelangelo Casanova',
-          url: buildFrontendPublicCardPath(slug),
-          icon: media.icon,
-          avatarUrl: media.avatarUrl,
-          profileId: profile.id,
-          eventId: `announce:${Date.now()}`,
-        })
-      }
-    }
+    if (ok) delivered += 1
   }
 
   return {
     published: true,
     title,
     body: message,
-    cardName: profile?.name || 'Michaelangelo Casanova',
-    cardSlug: profile?.slug || 'michaelangelo-casanova',
-    publishedAt: new Date().toISOString(),
+    cardName: profile.name,
+    cardSlug: slug,
+    delivered,
+    publishedAt: announcement.createdAt.toISOString(),
+  }
+}
+
+type DeferredCardHandoff = {
+  cardSlug: string
+  profileId?: string
+  guestId?: string
+  browserEndpoint?: string
+  expiresAt: number
+}
+
+/** Pending installs per network. Several people can share one IP, so each visitor keeps their own row. */
+const deferredCardHandoffs = new Map<string, DeferredCardHandoff[]>()
+
+function normalizeClientIp(raw?: string): string {
+  const ip = (raw || '')
+    .split(',')[0]
+    .trim()
+    .replace(/^::ffff:/, '')
+  return ip || 'unknown'
+}
+
+export async function recordDeferredCardHandoff(input: {
+  cardSlug?: string
+  profileId?: string
+  guestId?: string
+  browserEndpoint?: string
+  clientIp?: string
+}) {
+  const slug = (input.cardSlug || '').trim()
+  const profileId = (input.profileId || '').trim() || undefined
+  if (!slug && !profileId) {
+    throw new AppError(400, 'cardSlug or profileId is required')
+  }
+
+  const key = normalizeClientIp(input.clientIp)
+  const now = Date.now()
+  for (const [k, rows] of deferredCardHandoffs.entries()) {
+    const live = rows.filter((row) => row.expiresAt >= now)
+    if (live.length) deferredCardHandoffs.set(k, live)
+    else deferredCardHandoffs.delete(k)
+  }
+
+  const guestId = (input.guestId || '').trim() || undefined
+  // The same visitor tapping install on another card replaces their earlier choice.
+  const others = (deferredCardHandoffs.get(key) || []).filter((row) => !guestId || row.guestId !== guestId)
+  deferredCardHandoffs.set(key, [
+    ...others.slice(-19),
+    {
+      cardSlug: slug,
+      profileId,
+      guestId,
+      browserEndpoint: (input.browserEndpoint || '').trim() || undefined,
+      expiresAt: now + 15 * 60 * 1000,
+    },
+  ])
+
+  return {
+    recorded: true,
+    cardSlug: slug,
+    expiresInSeconds: 900,
+  }
+}
+
+export async function claimDeferredCardHandoff(input: { deviceToken?: string; clientIp?: string }) {
+  const key = normalizeClientIp(input.clientIp)
+  const pending = (deferredCardHandoffs.get(key) || []).filter((entry) => entry.expiresAt >= Date.now())
+  // Two visitors on one network: the app asks the browser which card instead of guessing.
+  if (pending.length !== 1) return { matched: false }
+  const [row] = pending
+  deferredCardHandoffs.delete(key)
+
+  const deviceToken = (input.deviceToken || '').trim()
+  if (deviceToken) {
+    const connected = await connectPublicCard({
+      cardSlug: row.cardSlug || undefined,
+      profileId: row.profileId,
+      deviceToken,
+      guestId: row.guestId,
+      browserEndpoint: row.browserEndpoint,
+    }).catch(() => null)
+
+    if (connected?.card) {
+      return {
+        matched: true,
+        card: connected.card,
+        guestId: row.guestId,
+      }
+    }
+  }
+
+  const profile = row.profileId
+    ? await prisma.profile.findUnique({ where: { id: row.profileId }, select: profileMediaSelect })
+    : await prisma.profile.findFirst({ where: { slug: row.cardSlug }, select: profileMediaSelect })
+
+  if (!profile) {
+    return { matched: false }
+  }
+
+  return {
+    matched: true,
+    card: {
+      id: profile.id,
+      profileId: profile.id,
+      slug: profile.slug || profile.id,
+      name: profile.name,
+      designation: profile.designation || 'vBiz Me Card',
+      companyName: profile.companyName || 'vBiz Me',
+      icon: mediaFromProfile(profile).icon,
+      role: 'follower' as const,
+      muted: false,
+    },
+    guestId: row.guestId,
   }
 }
 
@@ -1631,12 +1658,13 @@ export default {
   registerAppDevice,
   updateAppDevicePrefs,
   sendAppDeviceTest,
-  loginAppOwner,
+  refreshAppSession,
+  disconnectAppOwner,
   createBrowserConnectToken,
   exchangeBrowserConnectToken,
   connectPublicCard,
-  requestPhoneVerification,
-  verifyPhoneConnect,
+  recordDeferredCardHandoff,
+  claimDeferredCardHandoff,
   listAppConnections,
   updateAppConnection,
   removeAppConnection,

@@ -2755,6 +2755,8 @@ const saveGuestUser = async (
 type PublicNoteOptions = {
   authorName?: string
   visitorId?: string
+  /** Browser-wide guest id, used only to link replies to this visitor's phone app. */
+  guestId?: string
   /** Visitor browser's Web Push endpoint (when they allowed notifications) — for owner replies. */
   pushEndpoint?: string
 }
@@ -2819,11 +2821,13 @@ const saveNote = async (profileId: string, content: string, options: PublicNoteO
 
   const authorName = options.authorName?.trim().slice(0, 200)
   const visitorId = options.visitorId?.trim().slice(0, 128)
+  const guestId = options.guestId?.trim().slice(0, 128)
   // Lets the owner's reply reach this visitor by push even with no email / phone / account.
   const pushEndpointHash = await pushService.visitorEndpointHash(options.pushEndpoint)
   const meta = {
     ...(authorName ? { fullName: authorName } : {}),
     ...(visitorId ? { visitorId } : {}),
+    ...(guestId ? { guestId } : {}),
     ...(pushEndpointHash ? { pushEndpointHash } : {}),
     source: 'public_notepad',
   } satisfies Prisma.InputJsonValue

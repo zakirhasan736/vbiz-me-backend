@@ -60,7 +60,7 @@ const registerDevice = catchAsyncError(async (req, res) => {
 const updateDevicePrefs = catchAsyncError(async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>
   const data = await appPushService.updateAppDevicePrefs({
-    token: String(body.token || body.deviceToken || 'local-demo-device'),
+    token: String(body.token || body.deviceToken || ''),
     ownerPrefs:
       body.ownerPrefs && typeof body.ownerPrefs === 'object' ? (body.ownerPrefs as Record<string, boolean>) : undefined,
     cardSlug: typeof body.cardSlug === 'string' ? body.cardSlug : undefined,
@@ -107,18 +107,26 @@ const acknowledgeReceived = catchAsyncError(async (req, res) => {
   })
 })
 
-const loginOwner = catchAsyncError(async (req, res) => {
+const refreshSession = catchAsyncError(async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>
-  const data = await appPushService.loginAppOwner({
-    email: String(body.email || ''),
-    password: typeof body.password === 'string' ? body.password : undefined,
-    deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
-    browserEndpoint: typeof body.browserEndpoint === 'string' ? body.browserEndpoint : undefined,
-  })
+  const data = await appPushService.refreshAppSession(String(body.refreshToken || ''))
   sendResponse(res, {
     success: true,
     statusCode: 200,
-    message: 'Connected to vBiz Me Back Office',
+    message: 'App session renewed',
+    data,
+  })
+})
+
+const disconnectOwner = catchAsyncError(async (req, res) => {
+  const body = (req.body || {}) as Record<string, unknown>
+  const data = await appPushService.disconnectAppOwner(
+    typeof body.deviceToken === 'string' ? body.deviceToken : undefined
+  )
+  sendResponse(res, {
+    success: true,
+    statusCode: 200,
+    message: 'Phone disconnected from Back Office',
     data,
   })
 })
@@ -168,47 +176,20 @@ const exchangeBrowserConnect = catchAsyncError(async (req, res) => {
 })
 
 const connectCard = catchAsyncError(async (req, res) => {
+  const user = await resolveOptionalUser(req)
   const body = (req.body || {}) as Record<string, unknown>
   const data = await appPushService.connectPublicCard({
     cardSlug: typeof body.cardSlug === 'string' ? body.cardSlug : undefined,
     profileId: typeof body.profileId === 'string' ? body.profileId : undefined,
-    deviceToken: String(body.deviceToken || body.token || 'local-demo-device'),
+    deviceToken: String(body.deviceToken || body.token || ''),
+    userId: user?.id ?? null,
     guestId: typeof body.guestId === 'string' ? body.guestId : undefined,
-    email: typeof body.email === 'string' ? body.email : undefined,
-    phone: typeof body.phone === 'string' ? body.phone : undefined,
     browserEndpoint: typeof body.browserEndpoint === 'string' ? body.browserEndpoint : undefined,
-    clientIp: req.ip,
   })
   sendResponse(res, {
     success: true,
     statusCode: 200,
     message: 'Card connected in vBiz Me Connects',
-    data,
-  })
-})
-
-const connectPhone = catchAsyncError(async (req, res) => {
-  const body = (req.body || {}) as Record<string, unknown>
-  const data = await appPushService.requestPhoneVerification(String(body.phone || ''))
-  sendResponse(res, {
-    success: true,
-    statusCode: 200,
-    message: 'Verification code sent',
-    data,
-  })
-})
-
-const verifyPhone = catchAsyncError(async (req, res) => {
-  const body = (req.body || {}) as Record<string, unknown>
-  const data = await appPushService.verifyPhoneConnect({
-    phone: String(body.phone || ''),
-    code: String(body.code || ''),
-    deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
-  })
-  sendResponse(res, {
-    success: true,
-    statusCode: 200,
-    message: 'Phone number linked',
     data,
   })
 })
@@ -231,7 +212,12 @@ const listConnections = catchAsyncError(async (req, res) => {
 const updateConnection = catchAsyncError(async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>
   const data = await appPushService.updateAppConnection(param(req.params.id), {
+    deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
     muted: typeof body.muted === 'boolean' ? body.muted : undefined,
+    preferences:
+      body.preferences && typeof body.preferences === 'object'
+        ? (body.preferences as Record<string, boolean>)
+        : undefined,
   })
   sendResponse(res, {
     success: true,
@@ -242,7 +228,10 @@ const updateConnection = catchAsyncError(async (req, res) => {
 })
 
 const deleteConnection = catchAsyncError(async (req, res) => {
-  const data = await appPushService.removeAppConnection(param(req.params.id))
+  const data = await appPushService.removeAppConnection(
+    param(req.params.id),
+    typeof req.query.deviceToken === 'string' ? req.query.deviceToken : undefined
+  )
   sendResponse(res, {
     success: true,
     statusCode: 200,
@@ -283,7 +272,7 @@ const createAnnouncementAction = catchAsyncError(async (req, res) => {
   const user = await resolveOptionalUser(req)
   const body = (req.body || {}) as Record<string, unknown>
   const data = await appPushService.publishQuickAnnouncement({
-    userId: user?.id ?? null,
+    user,
     profileId: typeof body.profileId === 'string' ? body.profileId : undefined,
     cardSlug: typeof body.cardSlug === 'string' ? body.cardSlug : undefined,
     title: typeof body.title === 'string' ? body.title : undefined,
@@ -297,31 +286,38 @@ const createAnnouncementAction = catchAsyncError(async (req, res) => {
   })
 })
 
-const replyOneOnOneAction = catchAsyncError(async (req, res) => {
+const recordDeferredCard = catchAsyncError(async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>
+  const clientIp =
+    (typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : undefined) || req.ip
+  const data = await appPushService.recordDeferredCardHandoff({
+    cardSlug: typeof body.cardSlug === 'string' ? body.cardSlug : undefined,
+    profileId: typeof body.profileId === 'string' ? body.profileId : undefined,
+    guestId: typeof body.guestId === 'string' ? body.guestId : undefined,
+    browserEndpoint: typeof body.browserEndpoint === 'string' ? body.browserEndpoint : undefined,
+    clientIp,
+  })
   sendResponse(res, {
     success: true,
     statusCode: 200,
-    message: '1-on-1 response sent',
-    data: {
-      requestId: String(body.requestId || 'req_sara_lee'),
-      action: String(body.action || 'accept'),
-      slot: String(body.slot || 'Thu, May 21 · 2:00 PM'),
-      updatedAt: new Date().toISOString(),
-    },
+    message: 'Deferred card handoff recorded',
+    data,
   })
 })
 
-const reminderDoneAction = catchAsyncError(async (req, res) => {
+const claimDeferredCard = catchAsyncError(async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>
+  const clientIp =
+    (typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : undefined) || req.ip
+  const data = await appPushService.claimDeferredCardHandoff({
+    deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
+    clientIp,
+  })
   sendResponse(res, {
     success: true,
     statusCode: 200,
-    message: 'Reminder marked as done',
-    data: {
-      id: String(body.id || ''),
-      doneAt: new Date().toISOString(),
-    },
+    message: data.matched ? 'Deferred card handoff claimed' : 'No pending card handoff',
+    data,
   })
 })
 
@@ -330,18 +326,17 @@ export default {
   updateDevicePrefs,
   sendDeviceTest,
   acknowledgeReceived,
-  loginOwner,
+  refreshSession,
+  disconnectOwner,
   connectBrowser,
   exchangeBrowserConnect,
   connectCard,
-  connectPhone,
-  verifyPhone,
+  recordDeferredCard,
+  claimDeferredCard,
   listConnections,
   updateConnection,
   deleteConnection,
   listNotifications,
   listCallerIdNumbers,
   createAnnouncementAction,
-  replyOneOnOneAction,
-  reminderDoneAction,
 }
