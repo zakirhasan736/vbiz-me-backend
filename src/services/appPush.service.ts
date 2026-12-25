@@ -4,6 +4,13 @@ import config from '../configs/config'
 import { buildFrontendPublicCardPath } from '../constants/frontendPublicCardPath'
 import { isStaffRole } from '../constants/userRole'
 import AppError from '../error/AppError'
+import {
+  describeAppAlert,
+  mergeInboxRows,
+  type AppAlertAction,
+  type AppAlertCategory,
+  type AppAlertRecipient,
+} from '../utils/appAlert'
 import authUtils from '../utils/auth.utils'
 import { crmLeadDisplayName, guestSaveCrmContactableWhere } from '../utils/crmLeadOrigin'
 import { crmProfileWhere, resolveCrmScopeKind } from '../utils/crmScope'
@@ -36,6 +43,7 @@ export type AppNotificationItem = {
   eventId: string
   kind: string
   channel: AppChannelId
+  category: AppAlertCategory
   audience: 'owner' | 'follower' | 'all'
   title: string
   body: string
@@ -76,61 +84,96 @@ const deviceOwnerPrefs = new Map<
   }
 >()
 
-export function resolveAppChannel(type: string): AppChannelId {
-  switch (type) {
-    case 'save_contact':
-    case 'viewer_return':
-    case 'lead_new':
-    case 'contact_saved':
-    case 'contact_saved_again':
-    case 'contact_became_lead':
-    case 'vcf_downloaded':
-      return 'leads'
-    case 'meeting_alert':
-    case 'one_on_one_request':
-    case 'one_on_one_confirmed':
-    case 'schedule_booked':
-    case 'schedule_starting':
-    case 'meeting_reminder':
-      return 'meetings'
-    case 'crm_note':
-    case 'wish_delivered':
-    case 'wish_changed':
-    case 'card_note':
-      return 'crm'
-    case 'lead_call':
-      return 'calls'
-    case 'wish_received':
-    case 'note_replied':
-    case 'one_on_one_proposed':
-      return 'messages'
-    case 'owner_test':
-    case 'admin_announcement':
-    case 'birthday_greeting':
-    case 'global_announcement':
-      return 'vbizme'
-    default:
-      return 'card_updates'
-  }
+const CHANNEL_BY_CATEGORY: Record<AppAlertCategory, AppChannelId> = {
+  lead: 'leads',
+  returning: 'leads',
+  meeting: 'meetings',
+  note: 'crm',
+  wish: 'crm',
+  offer: 'card_updates',
+  post: 'card_updates',
+  card_update: 'card_updates',
+  announcement: 'card_updates',
+  vbizme: 'vbizme',
+  test: 'vbizme',
 }
 
-export function buildLockScreenCopy(payload: PushPayload): { lockTitle: string; lockBody: string } {
-  const cardName = (payload.businessName || 'vBiz Me Connects').trim()
-  const t = String(payload.type || '')
-  let summary: string
-  if (t === 'save_contact' || t.includes('lead')) summary = 'New lead'
-  else if (t === 'viewer_return') summary = 'Returning visitor'
-  else if (t === 'meeting_alert' || t.includes('one_on_one') || t.includes('schedule')) summary = '1-on-1 request'
-  else if (t.includes('note')) summary = 'New note on your card'
-  else if (t.includes('wish')) summary = 'New message for you'
-  else if (t === 'offers') summary = 'New offer'
-  else if (t === 'news') summary = 'New blog post'
-  else if (t === 'announcement_updates') summary = 'New announcement'
-  else if (t === 'owner_test') summary = 'Test alert from vBiz Me'
-  else summary = 'Card update'
+/** Notes, wishes and meetings sent to a customer have their own phone setting: "Messages for you". */
+export function resolveAppChannel(category: AppAlertCategory, recipient: AppAlertRecipient): AppChannelId {
+  if (recipient === 'customer' && ['note', 'wish', 'meeting'].includes(category)) return 'messages'
+  return CHANNEL_BY_CATEGORY[category]
+}
+
+/** First app version that draws alerts itself. Older ones need Android to draw them. */
+const NATIVE_ALERTS_VERSION = [1, 1]
+
+export function drawsOwnAlerts(browser?: string | null, platform?: string | null): boolean {
+  const version = browser?.match(/^vBizMeConnect\/(\d+)\.(\d+)/)
+  if (!version || platform === 'ios') return false
+  const [major, minor] = [Number(version[1]), Number(version[2])]
+  return major > NATIVE_ALERTS_VERSION[0] || (major === NATIVE_ALERTS_VERSION[0] && minor >= NATIVE_ALERTS_VERSION[1])
+}
+
+const clip = (value: string, max: number) => (value.length > max ? `${value.slice(0, max - 1)}…` : value)
+
+export function buildFcmMessage(token: string, payload: PushPayload, eventId: string, ownAlerts: boolean) {
+  const cardName = payload.cardName || payload.businessName || 'vBiz Me'
+  const alert = describeAppAlert({ ...payload, type: String(payload.type || ''), cardName })
+  const channel = resolveAppChannel(alert.category, alert.recipient)
+  const icon = payload.icon || payload.avatarUrl || ''
+  const [primary, secondary] = alert.actions
+  const thread = payload.slug || payload.profileId || 'vbizme'
   return {
-    lockTitle: cardName,
-    lockBody: summary,
+    token,
+    // With a `notification` block Android draws a plain banner itself and the app never runs.
+    ...(ownAlerts ? {} : { notification: { title: payload.title, body: payload.body } }),
+    data: {
+      eventId,
+      kind: String(payload.type || ''),
+      channel,
+      category: alert.category,
+      recipient: alert.recipient,
+      title: clip(payload.title, 120),
+      body: clip(payload.body, 400),
+      contextLine: clip(alert.contextLine, 90),
+      cardName: clip(cardName, 80),
+      cardSlug: String(payload.slug || ''),
+      // FCM allows 4 KB in total.
+      cardIcon: icon.length <= 1200 ? icon : '',
+      profileId: String(payload.profileId || payload.profile_id || ''),
+      url: String(payload.url || '/'),
+      lockTitle: clip(cardName, 80),
+      lockBody: alert.lockText,
+      isPublic: alert.isPublic ? '1' : '0',
+      initials: alert.initials,
+      avatarBg: alert.colors.bg,
+      avatarFg: alert.colors.fg,
+      primaryId: primary?.id || '',
+      primaryLabel: primary?.label || '',
+      secondaryId: secondary?.id || '',
+      secondaryLabel: secondary?.label || '',
+      sentAt: String(Date.now()),
+    },
+    android: {
+      priority: 'HIGH' as const,
+      ...(ownAlerts
+        ? {}
+        : {
+            notification: { channel_id: channel, visibility: alert.isPublic ? 'PUBLIC' : 'PRIVATE', sound: 'default' },
+          }),
+    },
+    apns: {
+      headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+      payload: {
+        aps: {
+          alert: { title: payload.title, subtitle: alert.contextLine, body: payload.body },
+          sound: 'default',
+          'mutable-content': 1,
+          'interruption-level': 'time-sensitive',
+          'thread-id': thread,
+        },
+      },
+    },
   }
 }
 
@@ -213,34 +256,48 @@ async function getFirebaseAccessToken(): Promise<{ projectId: string; accessToke
 }
 
 export async function sendFcmNotification(
-  sub: { id: string; endpoint: string },
+  sub: { id: string; endpoint: string; browser?: string | null; platform?: string | null },
   payload: PushPayload
 ): Promise<boolean> {
   const fcmToken = extractFcmToken(sub.endpoint)
-  const channel = resolveAppChannel(String(payload.type || ''))
-  const { lockTitle, lockBody } = buildLockScreenCopy(payload)
   const eventId = payload.eventId || `${payload.type}:${Date.now()}`
+
+  const device =
+    sub.browser !== undefined
+      ? sub
+      : await prisma.pushSubscription
+          .findFirst({
+            where: { endpointHash: hashEndpoint(sub.endpoint) },
+            orderBy: { updatedAt: 'desc' },
+            select: { browser: true, platform: true },
+          })
+          .catch(() => null)
+  const message = buildFcmMessage(fcmToken, payload, String(eventId), drawsOwnAlerts(device?.browser, device?.platform))
+  const { data } = message
+  const actions: AppAlertAction[] = [
+    { id: data.primaryId as AppAlertAction['id'], label: data.primaryLabel, kind: 'primary' },
+    { id: data.secondaryId as AppAlertAction['id'], label: data.secondaryLabel, kind: 'secondary' },
+  ]
 
   const item: AppNotificationItem = {
     id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     eventId,
     kind: String(payload.type || 'card_updates'),
-    channel,
-    audience:
-      channel === 'leads' || channel === 'crm' || channel === 'meetings' || payload.type === 'owner_test'
-        ? 'owner'
-        : 'follower',
+    channel: data.channel,
+    category: data.category,
+    audience: data.recipient === 'owner' ? 'owner' : 'follower',
     title: payload.title,
     body: payload.body,
-    lockTitle,
-    lockBody,
-    cardName: payload.businessName || 'vBiz Me',
+    lockTitle: data.lockTitle,
+    lockBody: data.lockBody,
+    cardName: data.cardName,
     cardSlug: payload.slug || '',
     cardIcon: payload.icon || payload.avatarUrl,
     profileId: payload.profileId || payload.profile_id,
     url: payload.url || '/',
     createdAt: new Date().toISOString(),
     read: false,
+    actions,
   }
 
   const existing = deviceNotifHistory.get(fcmToken) || []
@@ -267,54 +324,7 @@ export async function sendFcmNotification(
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        message: {
-          token: fcmToken,
-          notification: {
-            title: payload.title,
-            body: payload.body,
-          },
-          data: {
-            eventId: String(eventId),
-            kind: String(payload.type || ''),
-            channel: String(channel),
-            cardName: String(payload.businessName || 'vBiz Me'),
-            cardSlug: String(payload.slug || ''),
-            cardIcon: String(payload.icon || payload.avatarUrl || ''),
-            profileId: String(payload.profileId || payload.profile_id || ''),
-            url: String(payload.url || '/'),
-            lockTitle,
-            lockBody,
-          },
-          android: {
-            priority: 'HIGH',
-            notification: {
-              channel_id: channel,
-              visibility: 'PRIVATE',
-              sound: 'default',
-            },
-          },
-          apns: {
-            headers: {
-              'apns-priority': '10',
-              'apns-push-type': 'alert',
-            },
-            payload: {
-              aps: {
-                alert: {
-                  title: payload.title,
-                  subtitle: payload.businessName || 'vBiz Me Connects',
-                  body: payload.body,
-                },
-                sound: 'default',
-                'mutable-content': 1,
-                'interruption-level': 'time-sensitive',
-                'thread-id': payload.slug || payload.profileId || 'vbizme',
-              },
-            },
-          },
-        },
-      }),
+      body: JSON.stringify({ message }),
     })
 
     if (!res.ok) {
@@ -463,7 +473,10 @@ export async function registerAppDevice(input: {
       })
       // Owner alerts contain lead details, so "owner" comes from the signed-in account, never from the request body.
       const cardAudience = ownedProfileIds.has(card.id) ? 'owner' : 'follower'
-      const storedAudience = input.userId ? cardAudience : resolveStoredAudience(existing?.audience, cardAudience)
+      // Following a card without its owner's login makes this phone a customer of it, even if an owner used the
+      // phone before: otherwise it keeps getting owner alerts and never the card's news.
+      const storedAudience =
+        input.userId || input.reactivate ? cardAudience : resolveStoredAudience(existing?.audience, cardAudience)
       return prisma.pushSubscription.upsert({
         where: { profileId_endpointHash: { profileId: card.id, endpointHash } },
         create: {
@@ -481,8 +494,8 @@ export async function registerAppDevice(input: {
         },
         update: {
           endpoint,
-          browser,
-          platform,
+          // Unknown version: keep what the app reported last, it decides how alerts are drawn.
+          ...(input.appVersion ? { browser, platform } : {}),
           audience: storedAudience,
           ...(input.reactivate ? { isActive: true } : {}),
           lastUsedAt: new Date(),
@@ -596,8 +609,8 @@ export async function sendAppDeviceTest(input: {
   }
 
   const payload: PushPayload = {
-    title: input.title?.trim() || 'Test alert from vBiz Me',
-    body: input.body?.trim() || `Floating notifications and lock-screen alerts are active for ${businessName}.`,
+    title: input.title?.trim() || 'Alerts are working on this phone',
+    body: input.body?.trim() || `You’ll see alerts from ${profile?.name || businessName} like this one.`,
     type: input.kind?.trim() || 'owner_test',
     slug,
     businessName,
@@ -609,18 +622,14 @@ export async function sendAppDeviceTest(input: {
   }
 
   const sent = await sendFcmNotification({ id: subId, endpoint }, payload)
-  const { lockTitle, lockBody } = buildLockScreenCopy(payload)
 
   return {
     sent,
     notification: {
       eventId: payload.eventId,
       kind: payload.type,
-      channel: resolveAppChannel(String(payload.type)),
       title: payload.title,
       body: payload.body,
-      lockTitle,
-      lockBody,
       cardName: businessName,
       cardSlug: slug,
       cardIcon: media.icon,
@@ -687,8 +696,11 @@ export async function createBrowserConnectToken(user: { id: string; email: strin
   }
 }
 
+type AppBuild = { appVersion?: string; platform?: string }
+
 export async function exchangeBrowserConnectToken(input: {
   exchangeToken: string
+  build?: AppBuild
   deviceToken?: string
   browserEndpoint?: string
 }) {
@@ -707,6 +719,7 @@ export async function exchangeBrowserConnectToken(input: {
   if (input.deviceToken) {
     const reg = await registerAppDevice({
       token: input.deviceToken,
+      ...input.build,
       audience: 'owner',
       userId: row.userId,
       browserEndpoint: input.browserEndpoint || row.browserEndpoint,
@@ -751,6 +764,7 @@ export async function exchangeBrowserConnectToken(input: {
 }
 
 export async function connectPublicCard(input: {
+  build?: AppBuild
   cardSlug?: string
   profileId?: string
   deviceToken: string
@@ -770,6 +784,7 @@ export async function connectPublicCard(input: {
 
   const reg = await registerAppDevice({
     token: input.deviceToken,
+    ...input.build,
     profileId: card.id,
     audience: 'follower',
     userId: input.userId,
@@ -1073,7 +1088,9 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           })
           .catch(() => 0),
       ])
-      const returningVisitorsCount = stored.filter((s) => s.audience === 'owner' && s.kind.includes('returning')).length
+      const returningVisitorsCount = stored.filter(
+        (s) => s.category === 'returning' && Date.parse(s.createdAt) >= since24h.getTime()
+      ).length
       dailyBrief = {
         newContacts: newContactsCount,
         returningVisitors: returningVisitorsCount,
@@ -1119,10 +1136,11 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           id: `guest_${g.id}`,
           eventId: `save_contact:${g.id}`,
           kind: 'lead_new',
+          category: 'lead',
           channel: 'leads',
           audience: 'owner',
           title: leadName,
-          body: `Saved your card`,
+          body: `Saved your card ${cardName}`,
           lockTitle: cardName,
           lockBody: 'New lead',
           cardName,
@@ -1148,6 +1166,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           id: `1on1_${r.id}`,
           eventId: `one_on_one:${r.id}`,
           kind: 'one_on_one_request',
+          category: 'meeting',
           channel: 'meetings',
           audience: 'owner',
           title: r.guestName,
@@ -1185,6 +1204,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           id: `note_${n.id}`,
           eventId: `card_note:${n.id}`,
           kind: 'card_note',
+          category: 'note',
           channel: 'leads',
           audience: 'owner',
           title: senderName,
@@ -1212,6 +1232,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           id: `wish_${w.id}`,
           eventId: `crm_wish:${w.id}`,
           kind: isDelivered ? 'wish_delivered' : 'wish_changed',
+          category: 'wish',
           channel: 'crm',
           audience: 'owner',
           title: w.type || w.host || 'Wish & Outreach',
@@ -1238,7 +1259,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
     const endpointHash = hashEndpoint(endpoint)
     const followerSubs = await prisma.pushSubscription
       .findMany({
-        where: { endpointHash, isActive: true },
+        where: { endpointHash, isActive: true, audience: 'follower' },
         select: { profileId: true, profile: { select: { id: true, name: true, slug: true, companyName: true } } },
         take: 25,
       })
@@ -1265,6 +1286,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           id: `ann_${a.id}`,
           eventId,
           kind: 'announcement_updates',
+          category: 'announcement',
           channel: 'card_updates',
           audience: 'follower',
           title: a.title || `New announcement · ${cardName}`,
@@ -1315,6 +1337,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           id: `notereply_${n.id}`,
           eventId,
           kind: 'note_replied',
+          category: 'note',
           channel: 'messages',
           audience: 'follower',
           title: `${cardName} replied to your note`,
@@ -1364,6 +1387,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           id: `cust1on1_${reqRow.id}`,
           eventId,
           kind: 'one_on_one_confirmed',
+          category: 'meeting',
           channel: 'meetings',
           audience: 'follower',
           title: statusTitle,
@@ -1385,7 +1409,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
     }
   }
 
-  const combined = [...stored, ...dbItems].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  const combined = mergeInboxRows(stored, dbItems)
   return {
     items: combined.slice(0, 50),
     unreadCount: combined.filter((i) => !i.read).length,
@@ -1504,7 +1528,7 @@ export async function publishQuickAnnouncement(input: {
       endpoint: { startsWith: F2_PREFIX },
       OR: [{ preferences: { is: null } }, { preferences: { is: { announcementUpdates: true } } }],
     },
-    select: { id: true, endpoint: true },
+    select: { id: true, endpoint: true, browser: true, platform: true, audience: true },
   })
   const media = mediaFromProfile(profile)
   const slug = profile.slug || ''
@@ -1516,6 +1540,7 @@ export async function publishQuickAnnouncement(input: {
       type: 'announcement_updates',
       slug,
       businessName: profile.name || 'vBiz Me card',
+      recipient: sub.audience === 'owner' ? 'owner' : 'customer',
       url: slug ? buildFrontendPublicCardPath(slug) : '/',
       icon: media.icon,
       avatarUrl: media.avatarUrl,
@@ -1598,7 +1623,7 @@ export async function recordDeferredCardHandoff(input: {
   }
 }
 
-export async function claimDeferredCardHandoff(input: { deviceToken?: string; clientIp?: string }) {
+export async function claimDeferredCardHandoff(input: { deviceToken?: string; clientIp?: string; build?: AppBuild }) {
   const key = normalizeClientIp(input.clientIp)
   const pending = (deferredCardHandoffs.get(key) || []).filter((entry) => entry.expiresAt >= Date.now())
   // Two visitors on one network: the app asks the browser which card instead of guessing.
@@ -1612,6 +1637,7 @@ export async function claimDeferredCardHandoff(input: { deviceToken?: string; cl
       cardSlug: row.cardSlug || undefined,
       profileId: row.profileId,
       deviceToken,
+      build: input.build,
       guestId: row.guestId,
       browserEndpoint: row.browserEndpoint,
     }).catch(() => null)

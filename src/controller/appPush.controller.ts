@@ -160,12 +160,18 @@ const connectBrowser = catchAsyncError(async (req, res) => {
   })
 })
 
+const appBuild = (body: Record<string, unknown>) => ({
+  ...(typeof body.appVersion === 'string' ? { appVersion: body.appVersion } : {}),
+  ...(typeof body.platform === 'string' ? { platform: body.platform } : {}),
+})
+
 const exchangeBrowserConnect = catchAsyncError(async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>
   const data = await appPushService.exchangeBrowserConnectToken({
     exchangeToken: String(body.exchangeToken || body.token || ''),
     deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
     browserEndpoint: typeof body.browserEndpoint === 'string' ? body.browserEndpoint : undefined,
+    build: appBuild(body),
   })
   sendResponse(res, {
     success: true,
@@ -185,6 +191,7 @@ const connectCard = catchAsyncError(async (req, res) => {
     userId: user?.id ?? null,
     guestId: typeof body.guestId === 'string' ? body.guestId : undefined,
     browserEndpoint: typeof body.browserEndpoint === 'string' ? body.browserEndpoint : undefined,
+    build: appBuild(body),
   })
   sendResponse(res, {
     success: true,
@@ -312,6 +319,7 @@ const claimDeferredCard = catchAsyncError(async (req, res) => {
   const data = await appPushService.claimDeferredCardHandoff({
     deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
     clientIp,
+    build: appBuild(body),
   })
   sendResponse(res, {
     success: true,

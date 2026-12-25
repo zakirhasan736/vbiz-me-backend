@@ -246,7 +246,7 @@ export async function notifyExactCardOwnerInbox(opts: NotifyExactCardOwnerOpts):
         for (const row of relatedCards) pushTargets.add(row.id)
       }
       let sentCount = 0
-      const seenEndpoints = new Set<string>()
+      const seenEndpoints = new Set<string>(await pushService.mutedOwnerAppEndpoints(owner.profileId))
       for (const targetProfileId of pushTargets) {
         const pushResult = await pushService.sendToProfile(targetProfileId, pushPayload, {
           audience: 'owners',

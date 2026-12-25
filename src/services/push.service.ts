@@ -5,6 +5,7 @@ import config from '../configs/config'
 import { buildFrontendPublicCardPath, normalizeFrontendPublicCardPath } from '../constants/frontendPublicCardPath'
 import { isStaffRole, toApiRole } from '../constants/userRole'
 import AppError from '../error/AppError'
+import type { AppAlertRecipient } from '../utils/appAlert'
 import logger from '../utils/logger'
 import { ensureAbsoluteMediaUrl, looksLikeExternalPageUrl } from '../utils/mediaUrl'
 import { prisma } from '../utils/prisma'
@@ -63,6 +64,10 @@ export type PushPayload = {
    * replaces the first instead of stacking a duplicate.
    */
   eventId?: string
+  /** Phone app only: the card's own name (`businessName` can be a company with several cards). */
+  cardName?: string
+  /** Phone app only: is the reader this card's owner or one of its customers? */
+  recipient?: AppAlertRecipient
 }
 
 const PREFERENCE_FIELD: Record<PushPreferenceKey, keyof PushNotificationPreference> = {
@@ -692,6 +697,7 @@ const buildProfilePayload = async (
     slug,
     url,
     businessName,
+    cardName: profile.name?.trim() || businessName,
     icon,
     badge,
     image,
@@ -746,6 +752,15 @@ const saverEmailsForProfile = async (profileId: string) => {
   return normalizeEmails([...guests, ...contacts].map((row) => row.email || ''))
 }
 
+/** Phones where the owner switched this card off. Their other cards must not deliver its alerts instead. */
+const mutedOwnerAppEndpoints = async (profileId: string) => {
+  const rows = await prisma.pushSubscription.findMany({
+    where: { profileId, audience: 'owner', isActive: false, endpoint: { startsWith: 'fcm:' } },
+    select: { endpoint: true },
+  })
+  return rows.map((row) => row.endpoint)
+}
+
 const sendToProfile = async (
   profileId: string,
   partial: Omit<PushPayload, 'slug' | 'url' | 'businessName' | 'profile_id' | 'profileId'> &
@@ -769,7 +784,16 @@ const sendToProfile = async (
     return { sent: 0, skipped: true as const }
   }
   const allowPrivate = options?.allowPrivate || deliveryAudience === 'owners' || skipsPublicProfileGate(partial.type)
-  const payload = await buildProfilePayload(profileId, partial, { allowPrivate })
+  const payload = await buildProfilePayload(
+    profileId,
+    {
+      ...partial,
+      ...(deliveryAudience === 'all'
+        ? {}
+        : { recipient: deliveryAudience === 'owners' ? ('owner' as const) : ('customer' as const) }),
+    },
+    { allowPrivate }
+  )
   if (!payload) return { sent: 0, skipped: true as const }
 
   // Staff admins must not receive routine OWNER browser push (matrix §13).
@@ -871,10 +895,11 @@ const sendToProfile = async (
   // (an owner with 3 cards has 3 rows with the same endpoint) — without this set, every
   // caller that didn't pass seenEndpoints sent the same alert 2–3 times to one phone.
   const seen = options?.seenEndpoints ?? new Set<string>()
+  const muted = new Set(deliveryAudience === 'owners' ? await mutedOwnerAppEndpoints(profileId) : [])
   for (const sub of subscriptions) {
     if (suppressOwnerSubsForStaff && sub.audience === 'owner') continue
     if (!preferenceAllows(sub.preferences, payload.type)) continue
-    if (seen.has(sub.endpoint)) continue
+    if (seen.has(sub.endpoint) || muted.has(sub.endpoint)) continue
     seen.add(sub.endpoint)
     if (await sendOne(sub, payload)) sent += 1
   }
@@ -936,7 +961,11 @@ const sendToVisitorDevice = async (input: {
       orderBy: { lastUsedAt: 'desc' },
     }))
   if (!sub || input.seenEndpoints?.has(sub.endpoint)) return { sent: 0 }
-  const payload = await buildProfilePayload(input.profileId, input.partial, { allowPrivate: true })
+  const payload = await buildProfilePayload(
+    input.profileId,
+    { ...input.partial, recipient: 'customer' },
+    { allowPrivate: true }
+  )
   if (!payload) return { sent: 0 }
   const ok = await sendOne(sub, payload)
   if (ok) input.seenEndpoints?.add(sub.endpoint)
@@ -1189,6 +1218,7 @@ const pushService = {
   sendOwnerTest,
   sendToVisitorDevice,
   visitorEndpointHash,
+  mutedOwnerAppEndpoints,
   sendToProfile,
   notifyProfilesOnce,
   notifyProfileUpdate,
