@@ -11,7 +11,7 @@ import {
 import logger from '../utils/logger'
 import { prisma } from '../utils/prisma'
 import { collectProfileNotificationEmails } from '../utils/profileNotificationEmails'
-import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
+import { buildOwnerItemPath } from '../utils/pushOwnerDeepLink'
 import {
   DEFAULT_CAMPAIGN_TIMEZONE,
   isValidScheduleTime,
@@ -430,10 +430,10 @@ async function notifyCrmEventChange(input: {
         body,
         category: 'event',
         topic: 'crm',
-        href: buildOwnerBackofficePath('wish'),
+        href: buildOwnerItemPath('wish', row.id),
         eventKey: `${eventId}:${profileId}`,
         sendEmail: true,
-        push: { title, body, type: 'meeting_alert', url: buildOwnerBackofficePath('wish'), eventId },
+        push: { title, body, type: 'meeting_alert', url: buildOwnerItemPath('wish', row.id), eventId },
       })
       .catch((error) => logger.error('CRM event change owner notify failed', { profileId, error }))
   }
@@ -716,13 +716,13 @@ const create = async (actor: CrmActor, access: CrmAccessContext, input: CreateCr
                 title: `${actorLabel} scheduled ${row.type} on your card`,
                 body: `${row.date} at ${row.time} (${timezone}) for ${leadCountLabel}.`,
                 type: 'meeting_alert' as const,
-                url: buildOwnerBackofficePath('wish'),
+                url: buildOwnerItemPath('wish', row.id),
                 eventId: `crm_event_scheduled:${row.id}`,
               },
             }),
         category: 'event',
         topic: 'crm',
-        href: buildOwnerBackofficePath('wish'),
+        href: buildOwnerItemPath('wish', row.id),
         // Confirmation email to owner that the job is queued — not the public wish delivery.
         sendEmail: true,
         emailSubject: `Scheduled: ${row.type} — ${row.date} ${row.time}`,

@@ -42,6 +42,33 @@ export async function getPublicWish(token: string): Promise<PublicWish> {
   })
   if (!event || !event.reminderSentAt || event.status === 'Cancelled') throw new AppError(404, 'Wish not found')
 
+  if (event.profileId) {
+    const opened = await prisma.eventLog.findFirst({
+      where: { profileId: event.profileId, eventType: 'wish_opened', payload: { path: ['eventId'], equals: id } },
+      select: { id: true },
+    })
+    if (!opened) {
+      await prisma.eventLog.create({
+        data: { profileId: event.profileId, eventType: 'wish_opened', payload: { eventId: id } },
+      })
+      const wish = await prisma.crmEvent.findUnique({
+        where: { id },
+        select: { createdById: true, type: true },
+      })
+      if (wish?.createdById) {
+        const { notifyOwnerAccountSafe } = await import('./ownerAccountAlert.service')
+        notifyOwnerAccountSafe({
+          userId: wish.createdById,
+          type: 'wish_opened',
+          title: 'Your wish was opened',
+          body: `${wish.type} was opened for the first time.`,
+          url: `/crm?tab=events&event=${encodeURIComponent(id)}`,
+          eventId: `wish_opened:${id}`,
+        })
+      }
+    }
+  }
+
   const files = crmEventService
     .parseAttachments(event.attachments)
     .filter((file) => /^https:\/\//i.test(file.url))

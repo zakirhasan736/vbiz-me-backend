@@ -98,7 +98,9 @@ export type NotifyExactCardOwnerOpts = {
   eventKey?: string
   /** When true, announcement service also fans push via sendPush meta. Prefer explicit push below. */
   sendPushViaAnnouncement?: boolean
-  push?: Pick<PushPayload, 'title' | 'body' | 'type' | 'url' | 'eventId' | 'callerLead'>
+  push?: Pick<PushPayload, 'title' | 'body' | 'type' | 'url' | 'eventId' | 'callerLead' | 'crmOnly'>
+  /** Push also reaches the company account that manages this member card (never email or text). */
+  includeManagers?: boolean
   /** Email the exact card owner (Zoho when configured). */
   sendEmail?: boolean
   emailSubject?: string
@@ -231,6 +233,7 @@ export async function notifyExactCardOwnerInbox(opts: NotifyExactCardOwnerOpts):
         // Same event → same notification tag on the device (a repeat replaces, never stacks).
         eventId: opts.push.eventId || eventKey,
         callerLead: opts.push.callerLead,
+        crmOnly: opts.push.crmOnly,
       }
       // Web Push + SW: delivers after first Allow even when backoffice/card tab is closed.
       // Hit the event card plus every card the direct owner or corporate parent personally
@@ -254,6 +257,7 @@ export async function notifyExactCardOwnerInbox(opts: NotifyExactCardOwnerOpts):
           allowPrivate: true,
           includeSavers: false,
           seenEndpoints,
+          includeManagers: Boolean(opts.includeManagers) && targetProfileId === owner.profileId,
         })
         sentCount += pushResult?.sent ?? 0
       }
@@ -378,7 +382,7 @@ export async function notifyUserInbox(opts: {
   emailSubject?: string
   emailHtml?: string
   emailDetails?: OwnerNotifyEmailDetail[]
-  push?: Pick<PushPayload, 'title' | 'body' | 'type' | 'url'>
+  push?: Pick<PushPayload, 'title' | 'body' | 'type' | 'url' | 'eventId' | 'crmOnly'>
 }): Promise<{ sent: boolean }> {
   const userId = opts.userId.trim()
   if (!userId) return { sent: false }
@@ -433,6 +437,8 @@ export async function notifyUserInbox(opts: {
         body: opts.push.body,
         type: opts.push.type,
         url: opts.push.url || opts.href || buildOwnerBackofficePath('crm_notes'),
+        eventId: opts.push.eventId,
+        crmOnly: opts.push.crmOnly,
       },
       { audience: 'owners', allowPrivate: true }
     )
@@ -488,9 +494,38 @@ export async function notifyVisitorChannels(opts: {
   allowPush?: boolean
   /** Card the message is from: photo + name in the email header, sender "<card> via vBiz Me". */
   cardProfileId?: string | null
+  /** The visitor's own phone or browser, saved with their contact or note. */
+  endpointHash?: string | null
+  /** Same event → same id on every device, so a repeat replaces the first. */
+  eventId?: string
+  /** Shared by several calls about one event: each device is alerted once. */
+  seenEndpoints?: Set<string>
+  /** Called once with the channels that could not be delivered. */
+  onFailed?: (channels: string[]) => void
 }): Promise<void> {
   const email = opts.email?.trim().toLowerCase() || ''
   const phone = opts.phone?.trim() || ''
+  const seenEndpoints = opts.seenEndpoints ?? new Set<string>()
+
+  if (opts.allowPush && opts.endpointHash && opts.cardProfileId) {
+    // Their own device first: it shows the alert as a customer of this card. The owner devices of
+    // a customer who has a card too are deduplicated against it below.
+    await pushService
+      .sendToVisitorDevice({
+        endpointHash: opts.endpointHash,
+        profileId: opts.cardProfileId,
+        partial: {
+          title: opts.title,
+          body: opts.body,
+          type: opts.pushType || 'meeting_alert',
+          eventId: opts.eventId,
+          ...(opts.pushUrl ? { url: opts.pushUrl } : {}),
+          ...(opts.pushImage ? { image: opts.pushImage } : {}),
+        },
+        seenEndpoints,
+      })
+      .catch((error) => logger.error('Visitor device push failed', { error }))
+  }
 
   if (email) {
     if (opts.emailHtml) {
@@ -504,7 +539,10 @@ export async function notifyVisitorChannels(opts: {
           card,
           onBehalfOfCard: Boolean(card?.cardName),
         })
-        .catch((error) => logger.error('Visitor email notify failed', { email, error }))
+        .catch((error) => {
+          logger.error('Visitor email notify failed', { email, error })
+          opts.onFailed?.(['email'])
+        })
     }
     if (opts.allowPush) {
       // Recipient's own owner devices only — never follower/saver subscriptions on the card owner's card.
@@ -514,10 +552,12 @@ export async function notifyVisitorChannels(opts: {
           title: opts.title,
           body: opts.body,
           type: opts.pushType || 'meeting_alert',
+          recipient: 'customer',
+          eventId: opts.eventId,
           ...(opts.pushUrl ? { url: opts.pushUrl } : {}),
           ...(opts.pushImage ? { image: opts.pushImage } : {}),
         },
-        { audience: 'owners', allowPrivate: true }
+        { audience: 'owners', allowPrivate: true, seenEndpoints }
       )
     }
   }

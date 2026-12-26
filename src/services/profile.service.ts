@@ -1725,6 +1725,18 @@ const create = async (
     }
   }
 
+  if (profileOwnerId && profileOwnerId !== userId) {
+    const { notifyOwnerAccountSafe } = await import('./ownerAccountAlert.service')
+    notifyOwnerAccountSafe({
+      userId: profileOwnerId,
+      type: 'card_assigned',
+      title: `You now manage the ${String(raw.name || 'vBiz Me')} card`,
+      body: 'This card is now on your account.',
+      url: `/vcards/edit/home?cardId=${encodeURIComponent(profile.id)}`,
+      eventId: `card_assigned:${profile.id}`,
+    })
+  }
+
   // A new card that takes an old address of another card owns it from now on.
   await releaseSlugAlias(slug)
 
@@ -2551,6 +2563,8 @@ const update = async (
 
   // Card Settings and tab settings are not package-gated (wallpaper, media, SEO, extra fields).
   let existingSettingsMap: Map<string, string | null> | null = null
+  let hoursChanged = false
+  let introVideoChanged = false
   if (normalizedSettings) {
     const existingSettings = await safePrismaQuery(
       () => prisma.setting.findMany({ where: { profileId }, select: { key: true, value: true } }),
@@ -2611,6 +2625,8 @@ const update = async (
   if (normalizedSettings) {
     const existingMap = existingSettingsMap ?? new Map<string, string | null>()
     const changedEntries = Object.entries(normalizedSettings).filter(([key, value]) => existingMap.get(key) !== value)
+    hoursChanged = changedEntries.some(([key]) => /hour/i.test(key))
+    introVideoChanged = changedEntries.some(([key]) => /intro.?video|video_url/i.test(key))
     if (changedEntries.length) {
       await Promise.all(
         changedEntries.map(([key, value]) =>
@@ -2750,15 +2766,48 @@ const update = async (
   // Birthday / DOB is private — must not fire saver content preferences.
   const dobTouched = 'dob' in raw || 'dateOfBirth' in raw || 'birthDate' in raw
 
-  if (!lifecycleStatusChange && !dobTouched && (themeTouched || contactTouched || avatarTouched || nameTouched)) {
-    const area = pushAreaForProfileFields({ themeTouched, contactTouched, avatarTouched, nameTouched })
+  const profileFieldChanged = [
+    'name',
+    'companyName',
+    'email',
+    'phone',
+    'website',
+    'avatar',
+    'address',
+    'designation',
+  ].some((key) => key in raw && !sameProfileFieldValue(raw[key], (currentProfile as Record<string, unknown>)[key]))
+  const detailsChanged =
+    sharedProfileChangedKeys.length > 0 || hoursChanged || introVideoChanged || profileFieldChanged || themeTouched
+  if (!lifecycleStatusChange && !dobTouched && detailsChanged) {
+    const area = hoursChanged
+      ? {
+          tabId: 'profile',
+          title: 'Business hours updated',
+          bodyTemplate: '{{name}} updated business hours. Tap to open Contact.',
+        }
+      : introVideoChanged
+        ? {
+            tabId: 'home',
+            title: 'Intro video updated',
+            bodyTemplate: '{{name}} updated the intro video. Tap to watch it.',
+          }
+        : pushAreaForProfileFields({ themeTouched, contactTouched, avatarTouched, nameTouched })
     const businessName = updated.companyName || updated.name || 'A vBiz Me card'
-    const pushType = themeTouched ? 'theme_updates' : contactTouched ? 'contact_updates' : 'business_hours'
+    const pushType = hoursChanged
+      ? 'business_hours'
+      : themeTouched
+        ? 'theme_updates'
+        : contactTouched
+          ? 'contact_updates'
+          : 'theme_updates'
     pushService.notifyProfileUpdate(profileId, {
       type: pushType,
       title: area.title,
       body: renderPushAreaBody(area.bodyTemplate, businessName),
-      url: buildPublicCardPathWithTab(updated.slug, area.tabId),
+      url:
+        introVideoChanged && updated.slug
+          ? `/vCard/${updated.slug}/video`
+          : buildPublicCardPathWithTab(updated.slug, hoursChanged ? 'profile' : area.tabId),
     })
   }
 
@@ -3023,7 +3072,16 @@ const replaceCollection = async <T extends Record<string, unknown>>(
   })
   const owned = await getOwnedLite(profileId, userId, role)
   const preferenceType = pushService.preferenceKeyForCollection(kind)
-  if (preferenceType) {
+  const collectionChanged =
+    beforeCount !== items.length ||
+    JSON.stringify(beforeItems.map((row) => [row.id, row.title, row.name, row.status])) !==
+      JSON.stringify(
+        items.map((row) => {
+          const item = row as { id?: string; title?: string; name?: string; status?: unknown }
+          return [item.id, item.title, item.name, item.status]
+        })
+      )
+  if (preferenceType && collectionChanged) {
     const area = pushAreaForCollection(kind)
     const businessName = owned.companyName || owned.name || 'A vBiz Me card'
     pushService.notifyProfileUpdate(profileId, {
@@ -3268,7 +3326,7 @@ const upsertAboutMe = async (
     })
     const businessName = profile?.companyName || profile?.name || 'vBiz Me'
     pushService.notifyProfileUpdate(profileId, {
-      type: 'business_hours',
+      type: 'news',
       title: 'About Me updated',
       body: `${businessName} updated About Me. Tap to open that tab on their public card.`,
       url: buildPublicCardPathWithTab(profile?.slug, 'about'),
@@ -3282,7 +3340,7 @@ const upsertAboutMe = async (
   })
   const businessName = profile?.companyName || profile?.name || 'vBiz Me'
   pushService.notifyProfileUpdate(profileId, {
-    type: 'business_hours',
+    type: 'news',
     title: 'About Me updated',
     body: `${businessName} updated About Me. Tap to open that tab on their public card.`,
     url: buildPublicCardPathWithTab(profile?.slug, 'about'),
@@ -3442,7 +3500,7 @@ const createPost = async (
       body: area
         ? `${renderPushAreaBody(area.bodyTemplate, businessName)}${postTitle ? ` “${postTitle}”` : ''}`
         : `${businessName} published a new update${postTitle ? `: ${postTitle}` : ''}.`,
-      url: buildPublicCardPathWithTab(profile?.slug, area?.tabId),
+      url: buildPublicCardPathWithTab(profile?.slug, area?.tabId, created.id),
     })
   }
 
@@ -3545,7 +3603,7 @@ const updatePost = async (
       body: area
         ? `${renderPushAreaBody(area.bodyTemplate, businessName)}${postTitle ? ` “${postTitle}”` : ''}`
         : `${businessName} updated ${postTitle ? `“${postTitle}”` : 'a section'} on their card.`,
-      url: buildPublicCardPathWithTab(profile?.slug, area?.tabId),
+      url: buildPublicCardPathWithTab(profile?.slug, area?.tabId, updatedPost.id),
     })
   }
 

@@ -46,7 +46,7 @@ import { formatProfileLocation, hasProfileLocationParts } from '../utils/persona
 import { prisma } from '../utils/prisma'
 import { isPrismaColumnMismatch, isPrismaMissingTable, isPrismaSchemaDrift } from '../utils/prismaErrors'
 import { resolveStoredProductPricing } from '../utils/productPricing'
-import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
+import { buildOwnerItemPath } from '../utils/pushOwnerDeepLink'
 import {
   buildReturningViewCopy,
   formatReturningViewWhen,
@@ -2618,7 +2618,8 @@ const saveGuestUser = async (
           } Open CRM Leads to follow up.`,
           category: 'contact_save',
           topic: 'crm',
-          href: buildOwnerBackofficePath('leads'),
+          href: buildOwnerItemPath('lead', updated.id),
+          includeManagers: true,
           sendEmail: true,
           emailSubject: `CRM Leads: New lead — ${displayName}`,
           emailDetails: [
@@ -2631,7 +2632,8 @@ const saveGuestUser = async (
             title: `${displayName} became a lead`.slice(0, 80),
             body: `${displayName} shared their contact details through ${cardName}. Open vBiz Me to follow up.`,
             type: 'save_contact',
-            url: buildOwnerBackofficePath('leads'),
+            url: buildOwnerItemPath('lead', updated.id),
+            eventId: `save_contact:${updated.id}:lead`,
             callerLead: callerLeadPush(updated, profile),
           },
         })
@@ -2640,7 +2642,7 @@ const saveGuestUser = async (
     } else if (alertRepeatSave) {
       const displayName = crmLeadDisplayName(updated)
       const cardName = profile.name?.trim() || 'vBiz card'
-      const area = nowQualified ? buildOwnerBackofficePath('leads') : buildOwnerBackofficePath('contacts')
+      const area = nowQualified ? buildOwnerItemPath('lead', updated.id) : buildOwnerItemPath('contact', updated.id)
       void exactOwnerNotifyService
         .notifyExactCardOwnerInbox({
           profileId: profile.id,
@@ -2651,6 +2653,7 @@ const saveGuestUser = async (
           category: 'contact_save',
           topic: nowQualified ? 'crm' : 'card',
           href: area,
+          includeManagers: true,
           sendEmail: true,
           emailSubject: `Contact Saves: ${displayName} saved your card again`,
           emailDetails: [
@@ -2660,6 +2663,7 @@ const saveGuestUser = async (
           ],
           push: {
             ...savedContactAgainPush({ displayName, cardName, url: area }),
+            eventId: `save_contact:${updated.id}:again`,
             callerLead: callerLeadPush(updated, profile),
           },
         })
@@ -2714,11 +2718,11 @@ const saveGuestUser = async (
 
   // Exact card owner only. Qualified leads: push + inbox + email + owner SMS (monthly quota).
   // The visitor is not texted. Name-only saves stay push + inbox, with no SMS.
-  const ownerArea = qualifiedLead ? buildOwnerBackofficePath('leads') : buildOwnerBackofficePath('contacts')
+  const ownerArea = qualifiedLead ? buildOwnerItemPath('lead', row.id) : buildOwnerItemPath('contact', row.id)
   void exactOwnerNotifyService
     .notifyExactCardOwnerInbox({
       profileId: profile.id,
-      title: qualifiedLead ? `New CRM lead: ${displayName}` : `${displayName} viewed your contact details`,
+      title: qualifiedLead ? `New lead: ${displayName}` : `${displayName} saved your contact`,
       body: qualifiedLead
         ? `${displayName} shared contact details through ${cardName}.${email ? ` Email: ${email}.` : ''}${
             phone ? ` Phone: ${phone}.` : ''
@@ -2727,6 +2731,7 @@ const saveGuestUser = async (
       category: 'contact_save',
       topic: qualifiedLead ? 'crm' : 'card',
       href: ownerArea,
+      includeManagers: true,
       // Every save is emailed (texts are only for 1-on-1, Wish & Outreach and returning customers).
       sendEmail: true,
       emailSubject: qualifiedLead
@@ -2745,6 +2750,7 @@ const saveGuestUser = async (
           cardName,
           url: ownerArea,
         }),
+        eventId: `save_contact:${row.id}`,
         callerLead: callerLeadPush(row, profile),
       },
     })
@@ -2860,7 +2866,8 @@ const saveNote = async (profileId: string, content: string, options: PublicNoteO
         : `${authorLabel} left a note on your card. Open Contact Saves → Lead Notes to reply.`,
       category: 'note',
       topic: 'card',
-      href: buildOwnerBackofficePath('contact_notes'),
+      href: buildOwnerItemPath('note', note.id),
+      includeManagers: true,
       sendEmail: true,
       emailSubject: `Lead Notes: New note from ${authorLabel}`,
       emailDetails: [
@@ -2873,7 +2880,8 @@ const saveNote = async (profileId: string, content: string, options: PublicNoteO
         title: 'New note on your vBiz Me card',
         body: `${authorLabel.slice(0, 40)} left you a note. Open vBiz Me to read it.`,
         type: 'save_contact',
-        url: buildOwnerBackofficePath('contact_notes'),
+        url: buildOwnerItemPath('note', note.id),
+        eventId: `card_note:${note.id}`,
       },
     })
     .catch((error) => logger.error('Owner note inbox notify failed', { profileId: profile.id, error }))
@@ -2961,7 +2969,8 @@ const saveContactCard = async (
       body: `An anonymous visitor downloaded the contact details from ${cardLabel}. No email address or phone number was provided, so this activity stays in Contact Saves.`,
       category: 'contact_save',
       topic: 'card',
-      href: buildOwnerBackofficePath('contacts'),
+      href: '/',
+      includeManagers: true,
       sendEmail: true,
       emailSubject: `Contact Saves: someone saved your contact from ${cardLabel}`,
       push: savedContactPush({
@@ -2969,7 +2978,7 @@ const saveContactCard = async (
         named: false,
         displayName: 'Someone',
         cardName: cardLabel,
-        url: buildOwnerBackofficePath('contacts'),
+        url: '/',
       }),
     })
   })().catch((error) => logger.error('Owner VCF-save inbox notify failed', { profileId: profile.id, error }))
@@ -3169,7 +3178,8 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
       category: 'contact_save',
       topic: 'card',
       eventKey,
-      href: buildOwnerBackofficePath('contacts'),
+      href: savedGuest?.id ? buildOwnerItemPath('contact', savedGuest.id) : '/',
+      includeManagers: true,
       sendEmail: true,
       sendSms: textOwner,
       smsTopic: 'Repeat view',
@@ -3178,7 +3188,8 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
         title,
         body,
         type: 'viewer_return',
-        url: buildOwnerBackofficePath('contacts'),
+        url: savedGuest?.id ? buildOwnerItemPath('contact', savedGuest.id) : '/',
+        eventId: eventKey,
       },
     })
     .then(async (result) => {
@@ -3208,7 +3219,7 @@ const notifyReturningSavedGuest = async (profile: ReturningGuestProfile, guestId
 
 const trackEvent = async (
   input: {
-    eventType: 'social_click' | 'profile_view'
+    eventType: 'social_click' | 'profile_view' | 'card_share' | 'one_on_one_open'
     guestId: string
     channel?: string
     profileId?: string
@@ -3264,6 +3275,16 @@ const trackEvent = async (
         logger.error('Returning saved guest notification failed', { profileId: profile.id, guestId, error })
       })
     }
+    if (eventType === 'card_share') {
+      void notifyCardShared(profile, guestId).catch((error) => {
+        logger.error('Card share notification failed', { profileId: profile.id, guestId, error })
+      })
+    }
+    if (eventType === 'one_on_one_open') {
+      void notifyOneOnOneOpened(profile, guestId).catch((error) => {
+        logger.error('1-on-1 open notification failed', { profileId: profile.id, guestId, error })
+      })
+    }
     return {
       tracked: false as const,
       reason: 'already_counted' as const,
@@ -3316,6 +3337,18 @@ const trackEvent = async (
       .catch(() => undefined)
   }
 
+  if (eventType === 'card_share') {
+    void notifyCardShared(profile, guestId).catch((error) => {
+      logger.error('Card share notification failed', { profileId: profile.id, guestId, error })
+    })
+  }
+
+  if (eventType === 'one_on_one_open') {
+    void notifyOneOnOneOpened(profile, guestId).catch((error) => {
+      logger.error('1-on-1 open notification failed', { profileId: profile.id, guestId, error })
+    })
+  }
+
   return {
     tracked: true as const,
     eventType,
@@ -3323,6 +3356,83 @@ const trackEvent = async (
     profileId: profile.id,
     guestId,
   }
+}
+
+async function notifyCardShared(profile: ReturningGuestProfile, guestId: string) {
+  const dayKey = returningGuestDayKey()
+  const eventKey = `card_shared:${profile.id}:${guestId}:${dayKey}`
+  const claimed = await prisma.eventLog.findFirst({
+    where: { profileId: profile.id, eventType: 'card_shared_notice', payload: { path: ['key'], equals: eventKey } },
+    select: { id: true },
+  })
+  if (claimed) return
+  await prisma.eventLog.create({
+    data: { profileId: profile.id, eventType: 'card_shared_notice', payload: { key: eventKey, guestId } },
+  })
+  const saved = await prisma.guestUserData.findFirst({
+    where: { profileId: profile.id, meta: { path: ['guestId'], equals: guestId } },
+    select: { fullName: true },
+  })
+  const who = saved?.fullName?.trim() || 'Someone'
+  await exactOwnerNotifyService.notifyExactCardOwnerInbox({
+    profileId: profile.id,
+    title: 'Your card was shared',
+    body: `${who} shared ${profile.name || 'your card'}.`,
+    category: 'contact_save',
+    topic: 'card',
+    eventKey,
+    href: '/',
+    includeManagers: true,
+    sendSms: false,
+    push: {
+      title: 'Your card was shared',
+      body: `${who} shared ${profile.name || 'your card'}.`,
+      type: 'card_shared',
+      url: '/',
+      eventId: eventKey,
+    },
+  })
+}
+
+async function notifyOneOnOneOpened(profile: ReturningGuestProfile, guestId: string) {
+  const saved = await prisma.guestUserData.findFirst({
+    where: { profileId: profile.id, meta: { path: ['guestId'], equals: guestId } },
+    select: { id: true, fullName: true },
+  })
+  if (!saved) return
+  const dayKey = returningGuestDayKey()
+  const eventKey = `one_on_one_opened:${profile.id}:${saved.id}:${dayKey}`
+  const claimed = await prisma.eventLog.findFirst({
+    where: {
+      profileId: profile.id,
+      eventType: 'one_on_one_opened_notice',
+      payload: { path: ['key'], equals: eventKey },
+    },
+    select: { id: true },
+  })
+  if (claimed) return
+  await prisma.eventLog.create({
+    data: { profileId: profile.id, eventType: 'one_on_one_opened_notice', payload: { key: eventKey } },
+  })
+  const who = saved.fullName?.trim() || 'A saved contact'
+  await exactOwnerNotifyService.notifyExactCardOwnerInbox({
+    profileId: profile.id,
+    title: `${who} opened a 1-on-1`,
+    body: `${who} is looking at a 1-on-1 on ${profile.name || 'your card'}.`,
+    category: 'event',
+    topic: 'card',
+    eventKey,
+    href: buildOwnerItemPath('contact', saved.id),
+    includeManagers: true,
+    sendSms: false,
+    push: {
+      title: `${who} opened a 1-on-1`,
+      body: `${who} is looking at a 1-on-1 on ${profile.name || 'your card'}.`,
+      type: 'one_on_one_opened',
+      url: buildOwnerItemPath('contact', saved.id),
+      eventId: eventKey,
+    },
+  })
 }
 
 const publicCardService = {

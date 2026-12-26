@@ -1,6 +1,29 @@
 /** Push kinds that must arrive even when a card is unpublished or a content toggle is off. */
 /** owner_test = owner's own "Send test alert" from Settings — must bypass the same gates. */
-const OPERATIONAL_PUSH_TYPES = new Set(['meeting_alert', 'viewer_return', 'save_contact', 'owner_test'])
+const OPERATIONAL_PUSH_TYPES = new Set([
+  'meeting_alert',
+  'viewer_return',
+  'save_contact',
+  'owner_test',
+  'card_shared',
+  'one_on_one_opened',
+  'one_on_one_changed_by_customer',
+  'business_inquiry',
+  'review_submitted',
+  'daily_brief',
+  'wish_opened',
+  'wish_reminder',
+  'wish_delivery_failed',
+  'birthday_greeting',
+  'admin_announcement',
+  'security_new_login',
+  'security_password_changed',
+  'subscription_renewal',
+  'payment_failed',
+  'corporate_announcement',
+  'card_assigned',
+  'global_announcement',
+])
 
 /** Stored on PushSubscription.audience */
 export type PushSubscriberKind = 'follower' | 'owner'

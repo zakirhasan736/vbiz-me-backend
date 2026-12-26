@@ -358,7 +358,7 @@ const pushTest = catchAsyncError(async (req, res) => {
 
 const trackEvent = catchAsyncError(async (req, res) => {
   const body = req.body as {
-    eventType: 'social_click' | 'profile_view'
+    eventType: 'social_click' | 'profile_view' | 'card_share' | 'one_on_one_open'
     guestId: string
     channel?: string
     profileId?: string

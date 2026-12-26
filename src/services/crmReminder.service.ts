@@ -4,7 +4,7 @@ import authUtils from '../utils/auth.utils'
 import logger from '../utils/logger'
 import { prisma } from '../utils/prisma'
 import { collectProfileNotificationEmails } from '../utils/profileNotificationEmails'
-import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
+import { buildOwnerItemPath } from '../utils/pushOwnerDeepLink'
 import { noteOwnerPush, scheduleOwnerPush, wishLeadPush, wishOwnerDeliveredPush } from '../utils/pushRecipientCopy'
 import { crmEventEmailHtml, wishMediaSummary } from '../utils/wishEmail'
 import { wishFileKind, wishPageUrl } from '../utils/wishLink'
@@ -217,7 +217,7 @@ async function processWorkNoteReminders(leadMinutes: number) {
     for (const recipient of recipients) {
       await notifyEmails([recipient.email], title, body, {
         workNoteId: note.id,
-        href: buildOwnerBackofficePath('crm_notes'),
+        href: buildOwnerItemPath('work_note', note.id),
         ...(recipient.userId ? { userId: recipient.userId } : {}),
         ...(recipient.profileId || note.profileId ? { profileId: recipient.profileId || note.profileId || '' } : {}),
       })
@@ -236,7 +236,8 @@ async function processWorkNoteReminders(leadMinutes: number) {
           title: notePush.title,
           body: notePush.body,
           type: 'meeting_alert',
-          url: buildOwnerBackofficePath('crm_notes'),
+          url: buildOwnerItemPath('work_note', note.id),
+          crmOnly: true,
         },
         { audience: 'owners', allowPrivate: true }
       )
@@ -330,7 +331,7 @@ async function processMeetingReminders() {
 
     await notifyEmails(recipientList, `Upcoming: ${meeting.type}`, receiverBody, {
       meetingId: meeting.id,
-      href: buildOwnerBackofficePath('calendar'),
+      href: buildOwnerItemPath('meeting', meeting.id),
     })
 
     if (config.ZOHO_EMAIL_USER && config.ZOHO_EMAIL_PASSWORD) {
@@ -367,7 +368,7 @@ async function processMeetingReminders() {
       title: schedulePush.title,
       body: schedulePush.body,
       type: 'meeting_alert' as const,
-      url: meeting.meetLink || buildOwnerBackofficePath('calendar'),
+      url: buildOwnerItemPath('meeting', meeting.id),
     }
 
     // Once per device across all cards of the meeting.
@@ -385,7 +386,7 @@ async function processMeetingReminders() {
         `Your ${meeting.type} with ${meeting.host} starts at ${meeting.date} ${meeting.time}.${joinHint}`,
         {
           meetingId: meeting.id,
-          href: buildOwnerBackofficePath('calendar'),
+          href: buildOwnerItemPath('meeting', meeting.id),
           userId: meeting.createdBy.id,
         }
       )
@@ -527,6 +528,9 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
         cardUrl: wishSms.cardUrl,
         pushType: 'meeting_alert',
         allowPush: true,
+        endpointHash: wishLeadEndpointHash((lead as { meta?: unknown }).meta),
+        eventId: `wish:${event.id}:${lead.id}`,
+        seenEndpoints: leadPushSeen,
       })
       .catch((error) => logger.error('CRM wish lead notify failed', { error, leadId: lead.id, crmEventId: event.id }))
 
@@ -554,7 +558,7 @@ export async function deliverCrmEvent(event: CrmEventForDelivery): Promise<void>
   }
 
   // Card owner only: inbox + email + push (the text goes to the person the wish is for).
-  const wishHref = buildOwnerBackofficePath('wish')
+  const wishHref = buildOwnerItemPath('wish', event.id)
   for (const profileId of ownerProfileIds) {
     void exactOwnerNotifyService
       .notifyExactCardOwnerInbox({
@@ -634,6 +638,21 @@ async function processCrmEventReminders() {
       await deliverCrmEventById(event.id)
     } catch (error) {
       logger.error('CRM wish delivery failed', { crmEventId: event.id, error })
+      const failed = await prisma.crmEvent.findUnique({
+        where: { id: event.id },
+        select: { createdById: true, type: true, profileId: true },
+      })
+      if (failed?.createdById) {
+        const { notifyOwnerAccountSafe } = await import('./ownerAccountAlert.service')
+        notifyOwnerAccountSafe({
+          userId: failed.createdById,
+          type: 'wish_delivery_failed',
+          title: 'A wish was not delivered',
+          body: `${failed.type} could not be sent. Open the wish to try again.`,
+          url: `/crm?tab=events&event=${encodeURIComponent(event.id)}`,
+          eventId: `wish_delivery_failed:${event.id}`,
+        })
+      }
     }
   }
 }

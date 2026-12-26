@@ -57,7 +57,7 @@ export function toCallerLead(lead: LeadRow, card?: CardRow | null): CallerLead |
     cardSlug: card?.slug || '',
     savedAt,
     lastActivity: `Saved your card · ${savedAt.slice(0, 10)}`,
-    leadUrl: `/crm?tab=leads&q=${encodeURIComponent(lead.email?.trim() || phone)}`,
+    leadUrl: `/crm?tab=leads&lead=${encodeURIComponent(lead.id)}`,
   }
 }
 

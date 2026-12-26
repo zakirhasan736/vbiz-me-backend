@@ -3,7 +3,7 @@ import { SOCIAL_CHANNELS } from '../utils/dashboardAnalytics'
 
 const trackEvent = z
   .object({
-    eventType: z.enum(['social_click', 'profile_view']),
+    eventType: z.enum(['social_click', 'profile_view', 'card_share', 'one_on_one_open']),
     guestId: z.string().min(1),
     channel: z.enum(SOCIAL_CHANNELS).optional(),
     profileId: z.string().min(1).optional(),

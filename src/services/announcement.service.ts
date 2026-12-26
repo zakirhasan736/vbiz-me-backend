@@ -388,8 +388,11 @@ const create = async (actor: Actor, input: CreateAnnouncementInput) => {
   try {
     const meta = input.meta ?? {}
     const showPublic = isShowPublic(meta)
-    // Matrix §8.F / §18.1 #4 — back-office-only / inbox: never browser-push (public or owner).
-    const pushRequested = wantsSendPush(meta) && showPublic && !isInboxOnly(meta)
+    // Inbox rows stay silent. A public notice still pushes followers. An admin notice for the
+    // back office pushes the card owners, including when it is not shown on the public card.
+    const pushRequested =
+      !isInboxOnly(meta) &&
+      (showPublic ? wantsSendPush(meta) || isBackofficeOnly(meta) : isBackofficeOnly(meta) || wantsSendPush(meta))
 
     if (pushRequested) {
       void (async () => {
@@ -443,7 +446,7 @@ const create = async (actor: Actor, input: CreateAnnouncementInput) => {
           // Global public: every active subscription.
           // Backoffice-only global: never fan browser push to all owners/followers —
           // staff get email + in-app banner (Rule B: no admin browser push).
-          if (targetType === 'all' && showPublic) {
+          if (targetType === 'all' && (showPublic || isBackofficeOnly(meta))) {
             const subs = await prisma.pushSubscription.findMany({
               where: { isActive: true },
               select: { profileId: true },
@@ -451,10 +454,22 @@ const create = async (actor: Actor, input: CreateAnnouncementInput) => {
             for (const s of subs) profileIds.add(s.profileId)
           }
 
+          const companyName = includeCorporateTeam
+            ? (await prisma.user.findUnique({ where: { id: actor.id }, select: { name: true } }))?.name?.trim()
+            : ''
+          const rawTitle = row.title || defaultTitle(row.type as AnnouncementType)
           const payloadPartial = {
-            title: row.title || defaultTitle(row.type as AnnouncementType),
+            title: companyName ? `${companyName}: ${rawTitle}` : rawTitle,
             body: row.body,
-            type: 'announcement_updates',
+            type: showPublic
+              ? 'announcement_updates'
+              : includeCorporateTeam
+                ? 'corporate_announcement'
+                : targetType === 'all'
+                  ? 'global_announcement'
+                  : 'admin_announcement',
+            url: showPublic ? undefined : `/?announcement=${encodeURIComponent(row.id)}`,
+            eventId: `announce:${row.id}`,
           }
 
           // Public announcements → owners + opted-in push subscribers on those cards.

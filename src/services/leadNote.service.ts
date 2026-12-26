@@ -7,7 +7,7 @@ import {
   type CrmActor,
 } from '../utils/crmScope'
 import { prisma } from '../utils/prisma'
-import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
+import { buildOwnerItemPath } from '../utils/pushOwnerDeepLink'
 import { LEAD_NOTE_KINDS, type LeadNoteKind } from '../zodValidation/leadNote.zod'
 import exactOwnerNotifyService from './exactOwnerNotify.service'
 
@@ -170,7 +170,7 @@ async function notifyOwnerOfLeadNote(
   const authorName = author.name?.trim().slice(0, 40) || 'Your team'
   const title = `New note on ${leadName}`.slice(0, 80)
   const body = `${authorName} added a note on ${leadName} in your CRM. Open vBiz Me to read it.`
-  const href = buildOwnerBackofficePath('leads')
+  const href = buildOwnerItemPath('lead', leadId)
   await exactOwnerNotifyService.notifyExactCardOwnerInbox({
     actor: { id: author.id, email: author.email, name: author.name },
     profileId,
@@ -181,7 +181,7 @@ async function notifyOwnerOfLeadNote(
     href,
     eventKey: `lead_note:${noteId}`,
     sendEmail: true,
-    push: { title, body, type: 'meeting_alert', url: href },
+    push: { title, body, type: 'meeting_alert', url: href, eventId: `lead_note:${noteId}`, crmOnly: true },
   })
 }
 

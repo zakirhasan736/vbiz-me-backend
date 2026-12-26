@@ -266,8 +266,8 @@ export async function createWorkNote(actor: CrmActor, access: CrmAccessContext, 
 
   const { default: exactOwnerNotifyService } = await import('./exactOwnerNotify.service')
   const { noteAssigneePush, noteOwnerPush } = await import('../utils/pushRecipientCopy')
-  const { buildOwnerBackofficePath } = await import('../utils/pushOwnerDeepLink')
-  const crmNotesPath = buildOwnerBackofficePath('crm_notes')
+  const { buildOwnerItemPath } = await import('../utils/pushOwnerDeepLink')
+  const crmNotesPath = buildOwnerItemPath('work_note', row.id)
   const preview = (description || title).trim().slice(0, 180)
   const actorUser = await prisma.user.findUnique({
     where: { id: actor.id },
@@ -299,6 +299,8 @@ export async function createWorkNote(actor: CrmActor, access: CrmAccessContext, 
           body: ownerCopy.body,
           type: 'meeting_alert',
           url: crmNotesPath,
+          eventId: `work_note:${row.id}`,
+          crmOnly: true,
         },
       })
       .catch(() => undefined)
@@ -322,6 +324,8 @@ export async function createWorkNote(actor: CrmActor, access: CrmAccessContext, 
           body: assigneeCopy.body,
           type: 'meeting_alert',
           url: crmNotesPath,
+          eventId: `work_note:${row.id}`,
+          crmOnly: true,
         },
       })
       .catch(() => undefined)

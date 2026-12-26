@@ -21,7 +21,7 @@ test('a lead is matched by number and shown with the card it came from', () => {
   assert.equal(row?.name, 'Jane Doe')
   assert.equal(row?.company, 'Doe Ltd')
   assert.equal(row?.cardName, 'Card A')
-  assert.equal(row?.leadUrl, '/crm?tab=leads&q=jane%40example.com')
+  assert.equal(row?.leadUrl, '/crm?tab=leads&lead=g1')
 })
 
 test('the card country completes a local number', () => {

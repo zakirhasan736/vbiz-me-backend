@@ -7,6 +7,7 @@ import adminPackageRoute from './adminPackage.route'
 import adminProfileRoute from './adminProfile.route'
 import adminTeamRoute from './adminTeam.route'
 import adminUserRoute from './adminUser.route'
+import alertItemRoute from './alertItem.route'
 import { announcementActiveRoute, announcementAdminRoute } from './announcement.route'
 import appPushRoute from './appPush.route'
 import authRoute from './auth.route'
@@ -30,6 +31,7 @@ const router = Router()
 const modulePaths = [
   { path: '/auth', route: authRoute },
   { path: '/app', route: appPushRoute },
+  { path: '/alerts', route: alertItemRoute },
   { path: '/billing', route: billingRoute },
   { path: '/health', route: healthRoute },
   { path: '/fonts', route: fontsRoute },

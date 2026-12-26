@@ -14,6 +14,7 @@ describe('push area deep links', () => {
     assert.equal(encodePublicCardTabHash('services'), '#services')
     assert.equal(encodePublicCardTabHash('#Gallery'), '#gallery')
     assert.equal(buildPublicCardPathWithTab('wd-card', 'services'), '/vCard/wd-card#services')
+    assert.equal(buildPublicCardPathWithTab('wd-card', 'blog', 'post-1'), '/vCard/wd-card#blog/post-1')
   })
 
   it('names collection updates with the tab area and tap-to-open copy', () => {
@@ -54,5 +55,6 @@ describe('push area deep links', () => {
     assert.ok(blog)
     assert.equal(blog.tabId, 'blog')
     assert.match(blog.bodyTemplate, /Blog/)
+    assert.equal(pushAreaForPostType('Events')?.tabId, 'events')
   })
 })

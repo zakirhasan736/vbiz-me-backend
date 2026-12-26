@@ -611,6 +611,18 @@ const handleWebhook = async (rawBody: Buffer | string, signature: string | undef
     await syncStripeStatus(object, decision.stripeStatus)
   }
 
+  if (event.type === 'invoice.payment_failed' && refs.userId) {
+    const { notifyOwnerAccountSafe } = await import('./ownerAccountAlert.service')
+    notifyOwnerAccountSafe({
+      userId: refs.userId,
+      type: 'payment_failed',
+      title: 'Payment failed',
+      body: 'Your vBiz Me payment did not go through. Open billing to update it.',
+      url: '/settings',
+      eventId: `payment_failed:${event.id}`,
+    })
+  }
+
   try {
     await prisma.stripeEvent.create({ data: { eventId: event.id, type: event.type } })
   } catch (error) {

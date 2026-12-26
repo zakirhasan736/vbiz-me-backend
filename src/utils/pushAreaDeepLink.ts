@@ -9,12 +9,18 @@ export function encodePublicCardTabHash(tabId: string): string {
   return safe ? `#${safe}` : ''
 }
 
-export function buildPublicCardPathWithTab(slug: string | null | undefined, tabId?: string | null): string | undefined {
+export function buildPublicCardPathWithTab(
+  slug: string | null | undefined,
+  tabId?: string | null,
+  itemId?: string | null
+): string | undefined {
   const trimmed = slug?.trim()
   if (!trimmed) return undefined
   const path = buildFrontendPublicCardPath(trimmed)
   const hash = tabId ? encodePublicCardTabHash(tabId) : ''
-  return hash ? `${path}${hash}` : path
+  const item = itemId?.trim()
+  if (!hash) return path
+  return item ? `${path}${hash}/${encodeURIComponent(item)}` : `${path}${hash}`
 }
 
 export type PushAreaMeta = {
@@ -142,11 +148,17 @@ export function pushAreaForPostType(postTypeName?: string | null): PushAreaMeta 
   const name = (postTypeName || '').trim()
   if (!name) return null
   const lower = name.toLowerCase()
-  if (lower.includes('event')) return null
-
   const tab = getTabByPublicSectionName(name)
   const navId = tab ? TAB_KEY_TO_NAV_ID[tab.key] || tab.route || tab.key : ''
   const areaLabel = tab?.label || name
+  if (lower.includes('event')) {
+    return {
+      tabId: navId || 'events',
+      areaLabel: areaLabel || 'Events',
+      title: 'New event',
+      bodyTemplate: `{{name}} scheduled an event. Tap to open Events on their public card.`,
+    }
+  }
 
   if (lower.includes('announce')) {
     return {

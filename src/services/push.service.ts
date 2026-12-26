@@ -71,6 +71,11 @@ export type PushPayload = {
   recipient?: AppAlertRecipient
   /** Phone app only, owners only: lets the phone recognise this lead's calls (`callerLeadForPush`). */
   callerLead?: string
+  /**
+   * CRM work alerts (teammate leads, lead notes, work notes). Browser, email and text get them;
+   * the phone app does not until it reports that it has the CRM (`capabilities.crm`).
+   */
+  crmOnly?: boolean
 }
 
 const PREFERENCE_FIELD: Record<PushPreferenceKey, keyof PushNotificationPreference> = {
@@ -170,7 +175,8 @@ const snakeToPrismaData = (preferences: Partial<SnakeCasePreferences>): Preferen
 
 const preferenceAllows = (prefs: PushNotificationPreference | null | undefined, type: string): boolean => {
   if (type === 'meeting_alert' || type === 'viewer_return' || type === 'save_contact') return true
-  const key = type as PushPreferenceKey
+  // A vBiz Me announcement follows the same switch as a card's own announcements.
+  const key = (type === 'global_announcement' ? 'announcement_updates' : type) as PushPreferenceKey
   const field = PREFERENCE_FIELD[key]
   if (!field) return true
   if (!prefs) return DEFAULT_PREFERENCES[key] !== false
@@ -658,7 +664,7 @@ const isOperationalPushType = (type: string) =>
 const resolvePushOpenUrl = (partial: Pick<PushPayload, 'type' | 'url'>, slug?: string): string => {
   const raw = typeof partial.url === 'string' ? partial.url.trim() : ''
   if (/^https?:\/\//i.test(raw)) return raw
-  if (/^\/(crm|admin|dashboard|vcards|settings|notifications)\b/i.test(raw)) {
+  if (/^\/(crm|admin|dashboard|vcards|settings|notifications|events|1-on-1|wish)\b/i.test(raw) || /^\/\?/.test(raw)) {
     return raw.startsWith('/') ? raw : `/${raw}`
   }
   if (isOperationalPushType(partial.type) && !raw) return '/crm'
@@ -774,16 +780,18 @@ const sendToProfile = async (
     audience?: PushDeliveryAudience
     /** Cross-card dedupe: skip endpoints already notified for this logical event. */
     seenEndpoints?: Set<string>
+    /** Owners only: also alert the company account that manages this member card. */
+    includeManagers?: boolean
   }
 ) => {
   const deliveryAudience = options?.audience || defaultPushDeliveryAudience(partial.type)
   // Owner switched push alerts off (Settings → Notifications). The test alert still goes out so the
   // owner can check a device; customers' (followers') alerts are not affected.
-  if (
+  const ownerPushOff =
     deliveryAudience === 'owners' &&
     partial.type !== 'owner_test' &&
     !(await ownerChannelOnForProfile(profileId, 'push'))
-  ) {
+  if (ownerPushOff && !options?.includeManagers) {
     return { sent: 0, skipped: true as const }
   }
   const allowPrivate = options?.allowPrivate || deliveryAudience === 'owners' || skipsPublicProfileGate(partial.type)
@@ -793,7 +801,7 @@ const sendToProfile = async (
       ...partial,
       ...(deliveryAudience === 'all'
         ? {}
-        : { recipient: deliveryAudience === 'owners' ? ('owner' as const) : ('customer' as const) }),
+        : { recipient: partial.recipient ?? (deliveryAudience === 'owners' ? 'owner' : 'customer') }),
     },
     { allowPrivate }
   )
@@ -891,6 +899,21 @@ const sendToProfile = async (
           }
         }
       }
+      // The member turned their own push off: only the manager's devices are left.
+      if (ownerPushOff) subscriptions.length = 0
+      if (options?.includeManagers && corporateCards.length) {
+        const manager = await prisma.user.findUnique({ where: { id: corporateId }, select: { alertPush: true } })
+        if (manager?.alertPush !== false) {
+          subscriptions.push(
+            ...(await prisma.pushSubscription.findMany({
+              where: { profileId: { in: corporateCards.map((row) => row.id) }, isActive: true, audience: 'owner' },
+              include: { preferences: true },
+            }))
+          )
+        }
+      }
+    } else if (ownerPushOff) {
+      return { sent: 0, skipped: true as const }
     }
   }
 
@@ -994,11 +1017,11 @@ const visitorEndpointHash = async (endpoint: string | null | undefined) => {
 const notifyProfilesOnce = (
   profileIds: Iterable<string>,
   partial: Parameters<typeof sendToProfile>[1],
-  options: Omit<NonNullable<Parameters<typeof sendToProfile>[2]>, 'seenEndpoints'> = {}
+  options: NonNullable<Parameters<typeof sendToProfile>[2]> = {}
 ) => {
   const ids = [...new Set([...profileIds].filter(Boolean))]
   if (!ids.length) return
-  const seenEndpoints = new Set<string>()
+  const seenEndpoints = options.seenEndpoints ?? new Set<string>()
   void (async () => {
     for (const id of ids) {
       try {
@@ -1014,7 +1037,7 @@ const notifyProfileUpdate = (
   profileId: string,
   partial: Omit<PushPayload, 'slug' | 'url' | 'businessName' | 'profile_id' | 'profileId'> &
     Partial<Pick<PushPayload, 'slug' | 'url' | 'businessName'>>,
-  options?: { audience?: PushDeliveryAudience; allowPrivate?: boolean }
+  options?: { audience?: PushDeliveryAudience; allowPrivate?: boolean; includeManagers?: boolean }
 ) => {
   void sendToProfile(profileId, partial, options).catch((error) => {
     logger.error('Background push notify failed', error)
@@ -1070,7 +1093,7 @@ const sendTest = async (input: {
  */
 export const preferenceKeyForPostType = (postTypeName?: string | null): PushPreferenceKey | null => {
   const name = (postTypeName || '').toLowerCase()
-  if (name.includes('event')) return null
+  if (name.includes('event')) return 'event_updates'
   if (name.includes('announce')) return 'announcement_updates'
   if (name.includes('offer') || name.includes('promo')) return 'offers'
   return 'news'

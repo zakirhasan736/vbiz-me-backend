@@ -49,6 +49,10 @@ const registerDevice = catchAsyncError(async (req, res) => {
     userId: user?.id ?? null,
     browserEndpoint: typeof body.browserEndpoint === 'string' ? body.browserEndpoint : undefined,
     pauseBrowserPush: body.pauseBrowserPush !== false,
+    capabilities:
+      body.capabilities && typeof body.capabilities === 'object'
+        ? { crm: (body.capabilities as { crm?: unknown }).crm === true }
+        : undefined,
   })
   sendResponse(res, {
     success: true,

@@ -169,7 +169,7 @@ async function sendBirthdayOwnerPush(opts: {
       {
         title,
         body,
-        type: 'announcement_updates',
+        type: 'birthday_greeting',
         ...(opts.slug ? { slug: opts.slug } : {}),
       },
       {

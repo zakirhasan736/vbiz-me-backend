@@ -7,7 +7,7 @@ import logger from '../utils/logger'
 import { prisma } from '../utils/prisma'
 import { collectProfileNotificationEmails, resolveDirectOwnerUserId } from '../utils/profileNotificationEmails'
 import { exactOwnerPushProfileIds } from '../utils/pushAudience'
-import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
+import { buildOwnerBackofficePath, buildOwnerItemPath } from '../utils/pushOwnerDeepLink'
 import { DEFAULT_CAMPAIGN_TIMEZONE, zonedLocalDateTimeToUtc } from '../utils/scheduleTimezone'
 import type {
   CancelMeetingInput,
@@ -426,7 +426,7 @@ async function createStakeholderInboxNotice(opts: {
           // Card back-office (not CRM lead feed) — matrix §3 / §18 guest 1-on-1.
           category: 'event',
           topic: 'card',
-          href: buildOwnerBackofficePath('one_on_one', opts.profileId),
+          href: ownerRequestUrl(opts.requestId),
           profileId: opts.profileId,
           ...(userId ? { userId } : {}),
           ...(opts.slug ? { slug: opts.slug } : {}),
@@ -457,6 +457,10 @@ function notifyCardPush(
     },
     { audience: 'owners', allowPrivate: true }
   )
+}
+
+function ownerRequestUrl(requestId?: string | null) {
+  return buildOwnerItemPath('request', requestId)
 }
 
 async function sendEmailsSafe(
@@ -613,7 +617,7 @@ async function notifyGuestMeetingChange(opts: {
 async function notifyOwnerMeetingPush(
   profileId: string,
   _ownerEmails: string[],
-  payload: { title: string; body: string; url?: string },
+  payload: { title: string; body: string; url?: string; type?: string },
   _slug?: string | null
 ) {
   // Exact card only — never fan out to sibling corporate cards by email.
@@ -623,7 +627,7 @@ async function notifyOwnerMeetingPush(
       {
         title: payload.title,
         body: payload.body,
-        type: 'meeting_alert',
+        type: payload.type || 'meeting_alert',
         url: payload.url || buildOwnerBackofficePath('one_on_one', profileId),
       },
       { audience: 'owners', allowPrivate: true }
@@ -715,8 +719,9 @@ const createPublicRequest = async (input: CreatePublicRequestInput) => {
       // check on title + body; a stranger's free-text message plus email/phone reads like a
       // scam and got flagged "Possible spam". Full details stay in the inbox, email and back office.
       // Plain business wording: "would like to meet with you" read like dating/scam text.
-      title: `1-on-1 request on ${stakeholders.cardName}`.slice(0, 80),
+      title: `New 1-on-1 request from ${guestName}`.slice(0, 80),
       body: `${guestName.slice(0, 40)} sent a 1-on-1 request through your vBiz Me card. Review it in your Back Office.`,
+      url: ownerRequestUrl(row.id),
     },
     stakeholders.slug
   )
@@ -1026,9 +1031,10 @@ const confirmGuestSlot = async (requestId: string, input: ConfirmGuestSlotInput)
     profile.id,
     stakeholders.emails,
     {
-      title: `${request.guestName} confirmed the 1-on-1`,
+      title: `1-on-1 confirmed: ${request.guestName}`.slice(0, 80),
       body: `Meeting confirmed for ${dateLabel} at ${timeLabel}.`,
-      url: calendar.meetLink || undefined,
+      url: ownerRequestUrl(request.id),
+      type: 'one_on_one_changed_by_customer',
     },
     stakeholders.slug
   )
@@ -1217,6 +1223,21 @@ const cancelMeetingFromRequest = async (actor: Actor, input: CancelMeetingInput)
   await prisma.oneOnOneRequest.update({
     where: { id: request.id },
     data: { status: 'cancelled' },
+  })
+  const ownerName =
+    (await prisma.user.findUnique({ where: { id: request.cardOwnerUserId || '' }, select: { name: true } }))?.name ||
+    actor.name ||
+    'vCard owner'
+  await pushGuestMeetingNotification({
+    guestProfileId: await findGuestPushProfile(request.guestEmail),
+    cardProfileId: request.profileId,
+    guestPushEndpointHash: request.guestPushEndpointHash,
+    guestEmail: request.guestEmail,
+    ownerName,
+    eventType: 'cancelled',
+    dateLabel: 'your request',
+    timeLabel: '',
+    meetingUrl: guestPickUrl(request.id),
   })
   return { id: request.id, status: 'cancelled' }
 }

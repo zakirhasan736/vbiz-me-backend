@@ -64,10 +64,10 @@ const state = async () => {
   return ownerCards.map((card) => [card.profileId, card.id, card.muted])
 }
 
-test('a corporate owner sees every card, own card first and on, member cards off', async () => {
+test('a corporate owner sees every card, own card first and on, member cards on until switched off', async () => {
   assert.deepEqual(await state(), [
     ['own', 'row-own', false],
-    ['member', 'conn_owner_member', true],
+    ['member', 'conn_owner_member', false],
   ])
 })
 

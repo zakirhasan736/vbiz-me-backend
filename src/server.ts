@@ -9,6 +9,7 @@ import { startBirthdayWishCron } from './bootstrap/startBirthdayWishCron'
 import { startCardChangeHistoryCron } from './bootstrap/startCardChangeHistoryCron'
 import { startCrmReminderCron } from './bootstrap/startCrmReminderCron'
 import { startMediaHealthCron } from './bootstrap/startMediaHealthCron'
+import { startOwnerAlertCron } from './bootstrap/startOwnerAlertCron'
 import config from './configs/config'
 import { syncAllCorporateColors } from './services/corporateColors.service'
 import { startCrmWishScheduler } from './services/crmWishScheduler'
@@ -31,6 +32,7 @@ const main = async () => {
     startBirthdayWishCron()
     startBillingTrialCron()
     startCrmReminderCron()
+    startOwnerAlertCron()
     startCrmWishScheduler()
     // Corporate colors: make every team member card match its owner card (idempotent).
     setTimeout(() => {

@@ -129,8 +129,10 @@ describe('notification matrix — Section 18 routing contracts', () => {
     assert.match(oneOnOneService, /Card back-office \(not CRM lead feed\)/)
   })
 
-  it('blocks browser push for back-office-only announcements', () => {
-    assert.match(announcementService, /pushRequested = wantsSendPush\(meta\) && showPublic && !isInboxOnly\(meta\)/)
+  it('pushes public announcements and back-office admin notices, never inbox rows', () => {
+    assert.match(announcementService, /const pushRequested =/)
+    assert.match(announcementService, /!isInboxOnly\(meta\)/)
+    assert.match(announcementService, /admin_announcement/)
   })
 
   it('owner→guest note reply enables visitor push when subscribed', () => {

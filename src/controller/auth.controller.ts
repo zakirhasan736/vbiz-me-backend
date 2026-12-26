@@ -39,6 +39,27 @@ const login = catchAsyncError(async (req, res) => {
   const result = await authService.login(body)
 
   authUtils.setAuthCookies(res, result.accessToken, result.refreshToken)
+  if (result.profile?.id) {
+    const agent = (req.get('user-agent') || 'unknown').slice(0, 180)
+    const key = `${result.profile.id}:${agent}`
+    const { prisma } = await import('../utils/prisma')
+    const seen = await prisma.eventLog.findFirst({
+      where: { eventType: 'security_new_login', payload: { path: ['key'], equals: key } },
+      select: { id: true },
+    })
+    if (!seen) {
+      await prisma.eventLog.create({ data: { eventType: 'security_new_login', payload: { key } } })
+      const { notifyOwnerAccountSafe } = await import('../services/ownerAccountAlert.service')
+      notifyOwnerAccountSafe({
+        userId: result.profile.id,
+        type: 'security_new_login',
+        title: 'New sign-in to your account',
+        body: 'A new sign-in was recorded. If this was not you, change your password.',
+        url: '/settings',
+        eventId: `security_new_login:${result.profile.id}:${agent}`,
+      })
+    }
+  }
 
   sendResponse(res, {
     success: true,
@@ -173,6 +194,15 @@ const changePassword = catchAsyncError(async (req, res) => {
   }
 
   const data = await authService.changePassword(body, user.id)
+  const { notifyOwnerAccountSafe } = await import('../services/ownerAccountAlert.service')
+  notifyOwnerAccountSafe({
+    userId: user.id,
+    type: 'security_password_changed',
+    title: 'Your password was changed',
+    body: 'If this was not you, reset your password and review your account.',
+    url: '/settings',
+    eventId: `security_password_changed:${user.id}:${Date.now()}`,
+  })
 
   sendResponse(res, {
     success: true,

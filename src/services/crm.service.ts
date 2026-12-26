@@ -478,10 +478,17 @@ export async function createCrmLead(actor: CrmActor, rawBody: Record<string, unk
         body,
         category: 'lead',
         topic: 'crm',
-        href: '/crm',
+        href: `/crm?tab=leads&lead=${encodeURIComponent(row.id)}`,
         eventKey: `crm_lead_added:${row.id}`,
         sendEmail: true,
-        push: { title, body, type: 'save_contact', url: '/crm' },
+        push: {
+          title,
+          body,
+          type: 'save_contact',
+          url: `/crm?tab=leads&lead=${encodeURIComponent(row.id)}`,
+          eventId: `crm_lead_added:${row.id}`,
+          crmOnly: true,
+        },
       })
       .catch(() => undefined)
   }

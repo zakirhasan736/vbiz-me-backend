@@ -25,12 +25,52 @@ export type AppAlertAction = { id: 'open'; label: string; kind: 'primary' }
 
 type AlertCopy = { type?: string; title?: string; body?: string; url?: string }
 
-const OWNER_TYPES = new Set(['save_contact', 'viewer_return', 'meeting_alert', 'owner_test'])
+/** Alerts with one fixed kind, whatever they link to. */
+const TYPE_CATEGORY: Record<string, AppAlertCategory> = {
+  card_shared: 'returning',
+  one_on_one_opened: 'returning',
+  one_on_one_changed_by_customer: 'meeting',
+  business_inquiry: 'lead',
+  review_submitted: 'note',
+  wish_opened: 'wish',
+  wish_reminder: 'wish',
+  wish_delivery_failed: 'wish',
+  daily_brief: 'vbizme',
+  security_new_login: 'vbizme',
+  security_password_changed: 'vbizme',
+  subscription_renewal: 'vbizme',
+  payment_failed: 'vbizme',
+  corporate_announcement: 'vbizme',
+  card_assigned: 'vbizme',
+}
+
+const OWNER_TYPES = new Set([
+  'save_contact',
+  'viewer_return',
+  'meeting_alert',
+  'owner_test',
+  'admin_announcement',
+  'global_announcement',
+  'birthday_greeting',
+  ...Object.keys(TYPE_CATEGORY),
+])
+
+/** About the account itself: the lock screen says what kind of alert it is, not the details. */
+const PRIVATE_ACCOUNT_TYPES = new Set([
+  'daily_brief',
+  'security_new_login',
+  'security_password_changed',
+  'subscription_renewal',
+  'payment_failed',
+  'corporate_announcement',
+  'card_assigned',
+])
 
 export function classifyAppAlert(alert: AlertCopy): AppAlertCategory {
   const type = alert.type || ''
   const url = (alert.url || '').toLowerCase()
   const title = (alert.title || '').toLowerCase()
+  if (Object.hasOwn(TYPE_CATEGORY, type)) return TYPE_CATEGORY[type]
 
   switch (type) {
     case 'owner_test':
@@ -87,10 +127,24 @@ const OPEN_LABELS: Record<AppAlertCategory, string> = {
   test: 'Open',
 }
 
-export function appAlertActions(category: AppAlertCategory, recipient: AppAlertRecipient): AppAlertAction[] {
+const TYPE_OPEN_LABELS: Record<string, string> = {
+  card_shared: 'Open card stats',
+  one_on_one_opened: 'Open contact',
+  business_inquiry: 'Open inquiry',
+  review_submitted: 'Open review',
+  daily_brief: 'Open summary',
+  security_new_login: 'Open account',
+  security_password_changed: 'Open account',
+  subscription_renewal: 'Open billing',
+  payment_failed: 'Open billing',
+  card_assigned: 'Open card',
+}
+
+export function appAlertActions(category: AppAlertCategory, recipient: AppAlertRecipient, type = ''): AppAlertAction[] {
   const customer = recipient === 'customer'
-  const label =
-    customer && category === 'meeting'
+  const label = Object.hasOwn(TYPE_OPEN_LABELS, type)
+    ? TYPE_OPEN_LABELS[type]
+    : customer && category === 'meeting'
       ? 'Open 1-on-1'
       : customer && category === 'note'
         ? 'Open reply'
@@ -110,11 +164,35 @@ export function appAlertUrl(alert: AlertCopy & { category: AppAlertCategory; rec
 }
 
 /** Shown while the phone is locked: what happened, never a customer's name or message. */
-export function appAlertLockText(category: AppAlertCategory, recipient: AppAlertRecipient, title = ''): string {
+const TYPE_LOCK_TEXT: Record<string, string> = {
+  card_shared: 'Your card was shared',
+  one_on_one_opened: 'Someone is interested in a 1-on-1',
+  one_on_one_changed_by_customer: '1-on-1 changed',
+  business_inquiry: 'New business inquiry',
+  review_submitted: 'New review',
+  daily_brief: 'Your daily brief',
+  wish_opened: 'Your wish was opened',
+  wish_reminder: 'A wish goes out tomorrow',
+  wish_delivery_failed: 'A wish was not delivered',
+  security_new_login: 'Security alert',
+  security_password_changed: 'Security alert',
+  subscription_renewal: 'Plan update',
+  payment_failed: 'Billing alert',
+  corporate_announcement: 'Team announcement',
+  card_assigned: 'Card access changed',
+}
+
+export function appAlertLockText(
+  category: AppAlertCategory,
+  recipient: AppAlertRecipient,
+  title = '',
+  type = ''
+): string {
+  if (Object.hasOwn(TYPE_LOCK_TEXT, type)) return TYPE_LOCK_TEXT[type]
   const customer = recipient === 'customer'
   switch (category) {
     case 'lead':
-      return 'Someone saved your card'
+      return /^new lead|became a lead/i.test(title) ? 'New lead' : 'Someone saved your card'
     case 'returning':
       return 'A visitor is back on your card'
     case 'meeting':
@@ -141,7 +219,8 @@ export function appAlertLockText(category: AppAlertCategory, recipient: AppAlert
 }
 
 /** Card news is public, so the lock screen may show it in full. Everything else is about a person. */
-export function isPublicAppAlert(category: AppAlertCategory): boolean {
+export function isPublicAppAlert(category: AppAlertCategory, type = ''): boolean {
+  if (PRIVATE_ACCOUNT_TYPES.has(type)) return false
   return ['offer', 'post', 'card_update', 'announcement', 'vbizme', 'test'].includes(category)
 }
 
@@ -179,11 +258,11 @@ export function describeAppAlert(alert: AlertCopy & { recipient?: AppAlertRecipi
     recipient,
     /** Which card this is about, and the reader's relation to it. */
     contextLine: isVbizme ? 'vBiz Me' : `${recipient === 'owner' ? 'Your card' : 'Following'} · ${alert.cardName}`,
-    lockText: appAlertLockText(category, recipient, alert.title),
-    isPublic: isPublicAppAlert(category),
+    lockText: appAlertLockText(category, recipient, alert.title, alert.type),
+    isPublic: isPublicAppAlert(category, alert.type),
     initials: isVbizme ? 'vB' : initialsOf(person || alert.cardName),
     colors: COLORS[category],
-    actions: appAlertActions(category, recipient),
+    actions: appAlertActions(category, recipient, alert.type),
   }
 }
 

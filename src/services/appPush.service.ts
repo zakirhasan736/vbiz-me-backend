@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken'
 import crypto from 'node:crypto'
+import { Prisma } from '../../generated/prisma/client'
 import config from '../configs/config'
 import { buildFrontendPublicCardPath } from '../constants/frontendPublicCardPath'
 import { isStaffRole } from '../constants/userRole'
@@ -21,7 +22,7 @@ import { prisma } from '../utils/prisma'
 import { retryOnUniqueConflict } from '../utils/prismaErrors'
 import { buildPublicCardPathWithTab } from '../utils/pushAreaDeepLink'
 import { directCardOwnerId, resolveStoredAudience } from '../utils/pushAudience'
-import { buildOwnerBackofficePath } from '../utils/pushOwnerDeepLink'
+import { buildOwnerItemPath } from '../utils/pushOwnerDeepLink'
 import type { PushPayload, SnakeCasePreferences } from './push.service'
 import { mediaFromProfile, preferencesToSnake } from './push.service'
 
@@ -75,24 +76,81 @@ type BrowserExchangeRow = {
 
 const browserExchanges = new Map<string, BrowserExchangeRow>()
 const deviceNotifHistory = new Map<string, AppNotificationItem[]>()
-const deviceOwnerPrefs = new Map<
-  string,
-  {
-    leads: boolean
-    meetings: boolean
-    wishes: boolean
-    notes: boolean
-    dailyBrief: boolean
-    callerId: boolean
+
+export type AppOwnerPrefs = {
+  leads: boolean
+  meetings: boolean
+  wishes: boolean
+  notes: boolean
+  dailyBrief: boolean
+  callerId: boolean
+}
+type AppDeviceState = { ownerPrefs?: Partial<AppOwnerPrefs>; capabilities?: { crm?: boolean } }
+
+const DEFAULT_OWNER_PREFS: AppOwnerPrefs = {
+  leads: true,
+  meetings: true,
+  wishes: true,
+  notes: true,
+  dailyBrief: true,
+  callerId: true,
+}
+
+export function readAppState(value: unknown): AppDeviceState {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as AppDeviceState) : {}
+}
+
+/** What the phone said about itself: its alert switches and whether it has the CRM. */
+async function loadAppState(endpointHash: string): Promise<AppDeviceState> {
+  const row = await prisma.pushSubscription.findFirst({
+    where: { endpointHash, appState: { not: Prisma.DbNull } },
+    orderBy: { updatedAt: 'desc' },
+    select: { appState: true },
+  })
+  return readAppState(row?.appState)
+}
+
+/** Every card row of the phone holds the same state, so removing one card never loses it. */
+async function saveAppState(endpointHash: string, patch: AppDeviceState): Promise<AppDeviceState> {
+  const current = await loadAppState(endpointHash)
+  const next: AppDeviceState = {
+    ownerPrefs: { ...current.ownerPrefs, ...patch.ownerPrefs },
+    capabilities: { ...current.capabilities, ...patch.capabilities },
   }
->()
+  await prisma.pushSubscription.updateMany({ where: { endpointHash }, data: { appState: next } })
+  return next
+}
+
+/** Whether this phone wants the alert. Security, billing and vBiz Me alerts have no switch. */
+export function appStateAllows(
+  state: AppDeviceState,
+  alert: { type: string; category: AppAlertCategory; recipient: AppAlertRecipient; crmOnly?: boolean }
+): boolean {
+  if (alert.crmOnly && state.capabilities?.crm !== true) return false
+  if (alert.recipient !== 'owner') return true
+  const prefs = { ...DEFAULT_OWNER_PREFS, ...state.ownerPrefs }
+  if (alert.type === 'daily_brief') return prefs.dailyBrief
+  switch (alert.category) {
+    case 'lead':
+    case 'returning':
+      return prefs.leads
+    case 'meeting':
+      return prefs.meetings
+    case 'wish':
+      return prefs.wishes
+    case 'note':
+      return prefs.notes
+    default:
+      return true
+  }
+}
 
 const CHANNEL_BY_CATEGORY: Record<AppAlertCategory, AppChannelId> = {
   lead: 'leads',
   returning: 'leads',
   meeting: 'meetings',
-  note: 'crm',
-  wish: 'crm',
+  note: 'leads',
+  wish: 'messages',
   offer: 'card_updates',
   post: 'card_updates',
   card_update: 'card_updates',
@@ -101,9 +159,14 @@ const CHANNEL_BY_CATEGORY: Record<AppAlertCategory, AppChannelId> = {
   test: 'vbizme',
 }
 
-/** Notes, wishes and meetings sent to a customer have their own phone setting: "Messages for you". */
-export function resolveAppChannel(category: AppAlertCategory, recipient: AppAlertRecipient): AppChannelId {
-  if (recipient === 'customer' && ['note', 'wish', 'meeting'].includes(category)) return 'messages'
+/** The phone's own notification setting for this alert. `crm` is only for work alerts of an app that has the CRM. */
+export function resolveAppChannel(
+  category: AppAlertCategory,
+  recipient: AppAlertRecipient,
+  crmOnly = false
+): AppChannelId {
+  if (crmOnly) return 'crm'
+  if (recipient === 'customer' && category === 'note') return 'messages'
   return CHANNEL_BY_CATEGORY[category]
 }
 
@@ -117,19 +180,22 @@ export function drawsOwnAlerts(browser?: string | null, platform?: string | null
   return major > NATIVE_ALERTS_VERSION[0] || (major === NATIVE_ALERTS_VERSION[0] && minor >= NATIVE_ALERTS_VERSION[1])
 }
 
+/** iPhone Focus may only be interrupted for people waiting on an answer, not for card news. */
+const TIME_SENSITIVE_CHANNELS: AppChannelId[] = ['leads', 'meetings', 'messages']
+
 const clip = (value: string, max: number) => (value.length > max ? `${value.slice(0, max - 1)}…` : value)
 
 export function buildFcmMessage(token: string, payload: PushPayload, eventId: string, ownAlerts: boolean) {
   const cardName = payload.cardName || payload.businessName || 'vBiz Me'
   const alert = describeAppAlert({ ...payload, type: String(payload.type || ''), cardName })
-  const channel = resolveAppChannel(alert.category, alert.recipient)
+  const channel = resolveAppChannel(alert.category, alert.recipient, payload.crmOnly)
   const icon = payload.icon || payload.avatarUrl || ''
   const [primary] = alert.actions
   const thread = payload.slug || payload.profileId || 'vbizme'
   return {
     token,
     // With a `notification` block Android draws a plain banner itself and the app never runs.
-    ...(ownAlerts ? {} : { notification: { title: payload.title, body: payload.body } }),
+    ...(ownAlerts ? {} : { notification: { title: cardName, body: alert.lockText } }),
     data: {
       eventId,
       kind: String(payload.type || ''),
@@ -168,10 +234,10 @@ export function buildFcmMessage(token: string, payload: PushPayload, eventId: st
       headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
       payload: {
         aps: {
-          alert: { title: payload.title, subtitle: alert.contextLine, body: payload.body },
+          alert: { title: cardName, subtitle: alert.lockText, body: alert.isPublic ? payload.body : alert.lockText },
           sound: 'default',
           'mutable-content': 1,
-          'interruption-level': 'time-sensitive',
+          'interruption-level': TIME_SENSITIVE_CHANNELS.includes(channel) ? 'time-sensitive' : 'active',
           'thread-id': thread,
         },
       },
@@ -274,8 +340,16 @@ export async function sendFcmNotification(
             select: { browser: true, platform: true },
           })
           .catch(() => null)
+  const state = await loadAppState(hashEndpoint(sub.endpoint)).catch((): AppDeviceState => ({}))
   const message = buildFcmMessage(fcmToken, payload, String(eventId), drawsOwnAlerts(device?.browser, device?.platform))
   const { data } = message
+  const wanted = appStateAllows(state, {
+    type: String(payload.type || ''),
+    category: data.category,
+    recipient: data.recipient,
+    crmOnly: payload.crmOnly,
+  })
+  if (!wanted) return false
 
   const item: AppNotificationItem = {
     id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -295,7 +369,7 @@ export async function sendFcmNotification(
     url: data.url,
     createdAt: new Date().toISOString(),
     read: false,
-    actions: appAlertActions(data.category, data.recipient),
+    actions: appAlertActions(data.category, data.recipient, String(payload.type || '')),
   }
 
   const existing = deviceNotifHistory.get(fcmToken) || []
@@ -374,12 +448,12 @@ export async function pauseBrowserPushSubscriptions(input: {
   let pausedCount = 0
   const profileIds = [...new Set(input.profileIds.filter(Boolean))]
 
-  // 1) If an exact browser Web Push endpoint was passed from the web tab / deep link, pause it across all profiles
-  if (input.browserEndpoint?.trim() && !isFcmEndpoint(input.browserEndpoint)) {
+  // 1) If an exact browser Web Push endpoint was passed from the web tab / deep link, pause it for the cards the app now covers. Other cards keep their browser alerts.
+  if (profileIds.length && input.browserEndpoint?.trim() && !isFcmEndpoint(input.browserEndpoint)) {
     const browserHash = hashEndpoint(input.browserEndpoint.trim())
     const res = await prisma.pushSubscription
       .updateMany({
-        where: { endpointHash: browserHash, isActive: true },
+        where: { endpointHash: browserHash, isActive: true, profileId: { in: profileIds } },
         data: { isActive: false },
       })
       .catch(() => ({ count: 0 }))
@@ -421,6 +495,7 @@ export async function registerAppDevice(input: {
   pauseBrowserPush?: boolean
   /** Explicit connect / follow. A routine re-registration must not undo a mute. */
   reactivate?: boolean
+  capabilities?: { crm?: boolean }
 }) {
   const rawToken = (input.token || '').trim()
   if (!rawToken) throw new AppError(400, 'Device push token is required')
@@ -437,13 +512,12 @@ export async function registerAppDevice(input: {
     const owned = await prisma.profile.findMany({
       where: { OR: [{ userId: input.userId }, { companyUserId: input.userId }] },
       select: { id: true, userId: true, companyUserId: true },
-      take: 50,
+      take: 500,
     })
     for (const card of owned) {
-      if (directCardOwnerId(card) === input.userId || card.userId === input.userId) {
-        ownedProfileIds.add(card.id)
-        if (input.audience === 'owner') targetProfileIds.add(card.id)
-      }
+      // Own cards and member cards this account manages. Each can be switched off later.
+      ownedProfileIds.add(card.id)
+      if (input.audience === 'owner') targetProfileIds.add(card.id)
     }
   }
 
@@ -508,6 +582,12 @@ export async function registerAppDevice(input: {
     })
   }
 
+  const known = await loadAppState(endpointHash)
+  if (input.capabilities || Object.keys(known).length) {
+    // Also copies the phone's switches onto cards that were just added.
+    await saveAppState(endpointHash, { capabilities: input.capabilities })
+  }
+
   const pausedBrowserSubscriptions =
     input.pauseBrowserPush !== false
       ? await pauseBrowserPushSubscriptions({
@@ -545,23 +625,15 @@ export async function updateAppDevicePrefs(input: {
   profileId?: string
   preferences?: Partial<SnakeCasePreferences>
 }) {
-  const fcmToken = extractFcmToken(input.token)
-  const current = deviceOwnerPrefs.get(fcmToken) || {
-    leads: true,
-    meetings: true,
-    wishes: true,
-    notes: true,
-    dailyBrief: true,
-    callerId: true,
-  }
-  const updatedOwnerPrefs = {
-    ...current,
-    ...(input.ownerPrefs || {}),
-  }
-  deviceOwnerPrefs.set(fcmToken, updatedOwnerPrefs)
+  const ownerPrefs = Object.fromEntries(
+    Object.keys(DEFAULT_OWNER_PREFS)
+      .map((key) => [key, input.ownerPrefs?.[key as keyof AppOwnerPrefs]])
+      .filter(([, value]) => typeof value === 'boolean')
+  ) as Partial<AppOwnerPrefs>
+  const saved = await saveAppState(hashEndpoint(toFcmEndpoint(input.token)), { ownerPrefs })
 
   return {
-    ownerPrefs: updatedOwnerPrefs,
+    ownerPrefs: { ...DEFAULT_OWNER_PREFS, ...saved.ownerPrefs },
     updatedAt: new Date().toISOString(),
   }
 }
@@ -607,7 +679,7 @@ export async function sendAppDeviceTest(input: {
   }
 
   const payload: PushPayload = {
-    title: input.title?.trim() || 'Alerts are working on this phone',
+    title: input.title?.trim() || 'Test alert from vBiz Me',
     body: input.body?.trim() || `You’ll see alerts from ${profile?.name || businessName} like this one.`,
     type: input.kind?.trim() || 'owner_test',
     slug,
@@ -918,7 +990,7 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
       orderBy: { updatedAt: 'desc' },
       take: 200,
     })
-    // Their own cards first. A member's card stays off until it is switched on here.
+    // Their own cards first. Every card they manage is on until it is switched off here.
     const isOwn = (card: (typeof profiles)[number]) => directCardOwnerId(card) === input.userId
     for (const p of [...profiles.filter(isOwn), ...profiles.filter((card) => !isOwn(card))]) {
       seenProfileIds.add(p.id)
@@ -931,7 +1003,7 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
         companyName: p.companyName || 'vBiz Me',
         icon: mediaFromProfile(p).icon,
         role: 'owner',
-        muted: !isOwn(p),
+        muted: false,
       })
     }
   }
@@ -951,7 +1023,6 @@ export async function listAppConnections(input: { deviceToken?: string; userId?:
       const ownedCard = ownerCards.find((c) => c.profileId === s.profileId)
       if (ownedCard) {
         ownedCard.id = s.id
-        // Following a member's card as a customer does not switch its owner alerts on.
         ownedCard.muted = s.audience === 'owner' ? !s.isActive : ownedCard.muted
         continue
       }
@@ -1167,7 +1238,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
         })
       : []
     const switchedOn = new Map(switches.map((row) => [row.profileId, row.isActive]))
-    const owned = managed.filter((card) => switchedOn.get(card.id) ?? directCardOwnerId(card) === input.userId)
+    const owned = managed.filter((card) => switchedOn.get(card.id) ?? true)
     const profileIds = owned.map((p) => p.id)
     const profileById = new Map(owned.map((p) => [p.id, { ...p, icon: mediaFromProfile(p).icon }]))
 
@@ -1251,7 +1322,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           profileId: g.profileId,
           leadName,
           leadPhone: g.phone || undefined,
-          url: `/crm?tab=leads&q=${encodeURIComponent(g.email || leadName)}`,
+          url: buildOwnerItemPath('lead', g.id),
           createdAt: g.createdAt.toISOString(),
           read: false,
           actions: appAlertActions('lead', 'owner'),
@@ -1279,7 +1350,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           profileId: r.profileId,
           leadName: r.guestName,
           leadPhone: r.guestPhone || undefined,
-          url: `/events?profileId=${encodeURIComponent(r.profileId)}`,
+          url: buildOwnerItemPath('request', r.id),
           createdAt: r.createdAt.toISOString(),
           read: r.status !== 'open',
           actions: appAlertActions('meeting', 'owner'),
@@ -1310,7 +1381,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           cardSlug: card?.slug || '',
           cardIcon: card?.icon,
           profileId: n.profileId,
-          url: buildOwnerBackofficePath('contact_notes'),
+          url: buildOwnerItemPath('note', n.id),
           createdAt: n.createdAt.toISOString(),
           read: false,
           actions: appAlertActions('note', 'owner'),
@@ -1326,7 +1397,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           eventId: `crm_wish:${w.id}`,
           kind: isDelivered ? 'wish_delivered' : 'wish_changed',
           category: 'wish',
-          channel: 'crm',
+          channel: 'messages',
           audience: 'owner',
           title: w.type || w.host || 'Wish & Outreach',
           body: isDelivered
@@ -1338,7 +1409,7 @@ export async function listAppNotifications(input: { deviceToken?: string; userId
           cardSlug: card?.slug || '',
           cardIcon: card?.icon,
           profileId: w.profileId || undefined,
-          url: buildOwnerBackofficePath('wish'),
+          url: buildOwnerItemPath('wish', w.id),
           createdAt: w.createdAt.toISOString(),
           read: false,
           actions: appAlertActions('wish', 'owner'),
