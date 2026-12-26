@@ -696,11 +696,26 @@ export async function createBrowserConnectToken(user: { id: string; email: strin
 
 type AppBuild = { appVersion?: string; platform?: string }
 
+/** Every card the accounts with these emails own or manage. */
+async function managedCardIdsOf(emails: string[]): Promise<string[]> {
+  if (!emails.length) return []
+  const users = await prisma.user.findMany({ where: { email: { in: emails } }, select: { id: true } })
+  if (!users.length) return []
+  const userIds = users.map((user) => user.id)
+  const cards = await prisma.profile.findMany({
+    where: { OR: [{ userId: { in: userIds } }, { companyUserId: { in: userIds } }] },
+    select: { id: true },
+  })
+  return cards.map((card) => card.id)
+}
+
 export async function exchangeBrowserConnectToken(input: {
   exchangeToken: string
   build?: AppBuild
   deviceToken?: string
   browserEndpoint?: string
+  /** Other Back Office accounts still linked on this phone. Their alerts keep coming. */
+  linkedEmails?: string[]
 }) {
   const row = browserExchanges.get(input.exchangeToken.trim())
   if (!row || row.expiresAt < Date.now()) {
@@ -734,12 +749,14 @@ export async function exchangeBrowserConnectToken(input: {
       pauseBrowserPush: true,
       reactivate: stillConnected === 0,
     })
-    // The phone may have belonged to another account: stop that account's owner alerts here.
+    // The phone may have belonged to another account: stop that account's owner alerts here,
+    // unless the app says the account is still linked next to this one.
+    const alsoLinkedIds = await managedCardIdsOf(input.linkedEmails || [])
     await prisma.pushSubscription.updateMany({
       where: {
         endpointHash,
         audience: 'owner',
-        profileId: { notIn: managedIds },
+        profileId: { notIn: [...managedIds, ...alsoLinkedIds] },
       },
       data: { isActive: false },
     })
@@ -1098,11 +1115,26 @@ export async function removeAppConnection(connectionId: string, deviceToken?: st
   return { id: existing.id, removed: true }
 }
 
-/** "Disconnect this phone": stop owner alerts here. Followed cards stay. */
-export async function disconnectAppOwner(deviceToken?: string) {
+/**
+ * "Disconnect this phone": stop owner alerts here. Followed cards stay.
+ * With `accountEmail` only that account is unlinked; cards that `linkedEmails` also manage keep their switch.
+ */
+export async function disconnectAppOwner(
+  deviceToken?: string,
+  account?: { accountEmail?: string; linkedEmails?: string[] }
+) {
   if (!deviceToken?.trim()) throw new AppError(400, 'Device push token is required')
+  let onlyCards: string[] | null = null
+  if (account?.accountEmail) {
+    const kept = new Set(await managedCardIdsOf(account.linkedEmails || []))
+    onlyCards = (await managedCardIdsOf([account.accountEmail])).filter((id) => !kept.has(id))
+  }
   const res = await prisma.pushSubscription.updateMany({
-    where: { endpointHash: hashEndpoint(toFcmEndpoint(deviceToken)), audience: 'owner' },
+    where: {
+      endpointHash: hashEndpoint(toFcmEndpoint(deviceToken)),
+      audience: 'owner',
+      ...(onlyCards ? { profileId: { in: onlyCards } } : {}),
+    },
     data: { isActive: false },
   })
   return { disconnected: res.count }

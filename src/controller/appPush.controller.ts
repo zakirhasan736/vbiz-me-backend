@@ -119,10 +119,20 @@ const refreshSession = catchAsyncError(async (req, res) => {
   })
 })
 
+/** Emails of the other Back Office accounts linked on the same phone. */
+const linkedEmails = (body: Record<string, unknown>) =>
+  (Array.isArray(body.linkedEmails) ? body.linkedEmails : [])
+    .filter((email): email is string => typeof email === 'string' && Boolean(email.trim()))
+    .slice(0, 20)
+
 const disconnectOwner = catchAsyncError(async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>
   const data = await appPushService.disconnectAppOwner(
-    typeof body.deviceToken === 'string' ? body.deviceToken : undefined
+    typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
+    {
+      accountEmail: typeof body.accountEmail === 'string' ? body.accountEmail.trim() || undefined : undefined,
+      linkedEmails: linkedEmails(body),
+    }
   )
   sendResponse(res, {
     success: true,
@@ -172,6 +182,7 @@ const exchangeBrowserConnect = catchAsyncError(async (req, res) => {
     exchangeToken: String(body.exchangeToken || body.token || ''),
     deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : undefined,
     browserEndpoint: typeof body.browserEndpoint === 'string' ? body.browserEndpoint : undefined,
+    linkedEmails: linkedEmails(body),
     build: appBuild(body),
   })
   sendResponse(res, {
